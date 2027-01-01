@@ -70,6 +70,14 @@ class Drift:
         self.lost = False
         self.strange = 0
 
+    def restart(self):
+        """Forget what was measured, after the trackers themselves have been turned to a better direction."""
+        self.samples.clear()
+        self.learned, self.stance, self.last = [], None, None
+        self.turn = self.x = self.z = 0.0
+        self.goal = (0.0, 0.0, 0.0)
+        self.strange = 0
+
     @staticmethod
     def _neck(head):
         return head[0] + head[1] @ NECK

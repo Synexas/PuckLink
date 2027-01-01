@@ -27,6 +27,7 @@ from pathlib import Path
 
 import steam
 from link import Link, clean_name, new_code, own_ips, split_frame, tidy_code
+from align import Align
 from drift import Drift, unity_matrix
 from headset import PARTS, Headset, find_vrchat, osc_messages, read_poses
 from ik import Body
@@ -101,21 +102,20 @@ class Calibration:
                 d[1] = 0
                 right += d
                 dirs.append(d)
-        if not dirs:
-            raise NotReady("Need a left and right pair (feet, knees or elbows) to know which way you face.")
+        if not dirs and not forward:
+            raise NotReady("Walk around for a few seconds first, or add a left and right pair of trackers, so "
+                           "PuckLink knows which way you face.")
         if any(a.dot(b) < 0 for a in dirs for b in dirs):
             raise NotReady("Left and right look swapped on one pair. Check your assignments.")
-        if right.length() < (0.03 if pencil else 0.08):
+        if not forward and right.length() < (0.03 if pencil else 0.08):
             raise NotReady("Left and right trackers are too close together to tell which way you face."
                            + ("" if pencil else " Stand with your feet apart, or pick the pencil T-pose."))
-        # A short left-right line gives a shaky direction: 2 cm of error over 12 cm of feet is 10 degrees.
-        self.shaky = forward is None and right.length() < 0.5
         facing = math.degrees(math.atan2(-right[2], right[0]))
         if forward is not None:
-            walked = math.degrees(math.atan2(forward[0], forward[2]))
-            if abs((walked - facing + 180) % 360 - 180) > 60:
-                raise NotReady("That step didn't match the way your feet point.")
-            facing = walked
+            known = math.degrees(math.atan2(forward[0], forward[2]))
+            if dirs and abs((known - facing + 180) % 360 - 180) > 100:
+                raise NotReady("Your left and right trackers look swapped. Check your assignments.")
+            facing = known
         self.turn = rot_y(-facing)
 
         # One move for the whole set: the hip tracker goes to where a hip tracker sits, and every other
@@ -391,8 +391,8 @@ class App:
         self.drift = None                      # also holds how headset space lines up with body space
         self.body = None
         self.estimated = []
-        self.still = None                      # the captured pose, while waiting for the pencil step
-        self.step_path = deque()
+        self.align = Align()                   # learns how tracker space is turned against headset space
+        self.still = None                      # captured pose and headset, until the direction is known
         self.calibrated_at = self.streamed_at = 0
         self.steam = {}
         self.link = self.linked_to = None
@@ -420,7 +420,7 @@ class App:
             self.link, self.linked_to = (Link(*want, self.deliver) if want else None), want
         # VRChat shares the headset's position with whichever computer is next to it on the network.
         asks = c["device"] == "pc" and c["relay"] != "steamvr" or c["device"] == "laptop"
-        listen = asks and (c["drift"] or self.guesses() and c["device"] == "laptop") and (c["device"] == "pc" or c["device"] == "laptop" and c["target"] == "quest" and c["ip"])
+        listen = asks and (c["drift"] if c["device"] == "pc" else c["target"] == "quest" and c["ip"])
         if listen and not self.headset:
             try:
                 self.headset = Headset(own_ips, self.on_poses, self.trusted, log)
@@ -525,6 +525,8 @@ class App:
             before, device = self.cfg["roles"], self.cfg["device"]
             self.cfg = clean_config(new, self.cfg)
             if device != self.cfg["device"]:
+                self.align.clear()
+                self.still = None
                 self.cal, self.drift, self.phase, self.message = None, None, "idle", "Not calibrated yet"
                 self.head_at = 0
                 self.trackers, self.output = {}, {}
@@ -597,7 +599,7 @@ class App:
 
     def cancel(self):
         with self.lock:
-            self.message = "Skipped the step, so your direction may be a little off." if self.phase == "step" else "Cancelled"
+            self.message = "Cancelled"
             self.phase = "streaming" if self.cal else "idle"
 
     def send(self, address, xyz):
@@ -670,9 +672,11 @@ class App:
                     v = (p[0] - old).length() / max(now - t, .001)
                     self.moving[s] = (p[0], speed * .9 + v * .1, now)
             poses = self.poses()
-            if self.phase == "step":
-                self.forward_step(now, poses)
-            elif self.phase in ("countdown", "holding"):
+            if self.head and now - self.head_at < 0.2:
+                self.align.add(now, self.head, poses)
+            if self.still:
+                self.find_direction()
+            if self.phase in ("countdown", "holding"):
                 self.calibrate_step(now, poses)
             if self.cal:
                 self.stream(now, poses)
@@ -720,17 +724,19 @@ class App:
                 return
             still[role] = (centre, mean_rotation([w[1][role][1] for w in self.window]))
         try:
-            self.cal = Calibration(still, self.cfg)
+            seen = self.head if self.head and now - self.head_at < 0.5 else None
+            forward = self.align.forward(seen) if seen else None
+            self.cal = Calibration(still, self.cfg, forward)
         except NotReady as e:
             self.message = str(e)
             return
         self.start_drift(now)
         self.calibrated_at = now
-        if self.cfg["pose"] == "pencil" and self.cal.shaky:
-            self.still, self.step_path = still, deque()
-            self.phase, self.message = "step", "Hold still..."
-        else:
-            self.phase, self.message = "streaming", "Calibrated. Streaming to VRChat."
+        self.phase, self.message = "streaming", "Calibrated. Streaming to VRChat."
+        self.still = (still, seen) if seen and not forward else None
+        if self.still:
+            self.message = "Calibrated. Now walk around normally for a few seconds, before VRChat's own calibration, " \
+                           "so PuckLink can find exactly which way you face."
         self.cfg["nudge"] = dict(DEFAULTS["nudge"])
         self.save()
         # VRChat treats head rotation as a one-off alignment if nothing follows within 300 ms.
@@ -748,42 +754,32 @@ class App:
             except ValueError as e:
                 log(str(e))
 
-    def forward_step(self, now, poses):
-        """Pencil pose, no wide pair: one step forward shows exactly which way they face."""
-        if now - self.calibrated_at < 1.2:  # still sending the headset line-up; they hold the pose
+    def find_direction(self):
+        """Calibrated before the direction was known: turn the set as soon as walking about shows it."""
+        still, head = self.still
+        forward = self.align.forward(head)
+        if not forward:
             return
-        if not self.step_path:
-            beep(1300, 120)
-            threading.Timer(0.25, beep, (1300, 120)).start()
-        self.message = "Now take one step straight forward and bring your feet together again"
-        body = [k for k in self.still if k not in ("head", "left_elbow", "right_elbow") and k in poses]
-        done = None
-        if body and len(body) == len([k for k in self.still if k not in ("head", "left_elbow", "right_elbow")]):
-            move = mean(poses[k][0] - self.still[k][0] for k in body)
-            move[1] = 0
-            self.step_path.append((now, move))
-            while now - self.step_path[0][0] > 0.6:
-                self.step_path.popleft()
-            steady = now - self.step_path[0][0] > 0.5 and all((m - move).length() < 0.03 for _, m in self.step_path)
-            if steady and move.length() > 0.3:
-                done = move
-        elif not self.step_path:
-            self.step_path.append((now, Vec(0, 0, 0)))
-        if done is None and now - self.calibrated_at < 20:
+        self.still = None
+        try:
+            self.cal = Calibration(still, self.cfg, forward)
+        except NotReady as e:
+            self.message = str(e)
             return
-        self.phase, self.message = "streaming", "Calibrated. Streaming to VRChat."
-        if done is None:
-            self.message = "Calibrated without the step, so your direction may be a little off."
-        else:
-            if self.drift and now - self.head_at < 0.5:  # the headset saw the step too: no need to walk straight
-                seen = self.drift.local(self.head)
-                if math.hypot(seen[0], seen[2]) > 0.2:
-                    done = rot_y(-math.degrees(math.atan2(seen[0], seen[2]))) @ done
-            try:
-                self.cal = Calibration(self.still, self.cfg, done)
-            except NotReady as e:
-                self.message = f"{e} It was ignored. If you face backwards, left and right are swapped."
-        beep(1300, 500)
+        if self.drift:
+            self.drift.restart()
+        self.message = "Direction found. Now do your full-body calibration in VRChat."
+        beep(1300, 120)
+        threading.Timer(0.25, beep, (1300, 120)).start()
+
+    def direction_status(self):
+        """-> (text, looks healthy)"""
+        if self.align.turn is not None:
+            return "PuckLink knows which way you face.", True
+        if time.monotonic() - self.head_at > 2:
+            return "Your feet will show which way you face, so keep them level. " \
+                   "Sharing your headset's position makes this exact: see Drift correction in Fit.", False
+        return "Walk around normally with your headset on for a few seconds, and PuckLink learns which way you face.", False
 
     def fill_in(self, now, real, dt):
         """Estimates the wanted parts that have no tracker. An assigned tracker that is briefly out of
@@ -803,11 +799,11 @@ class App:
             if self.cfg["align_head"]:
                 self.send("/tracking/trackers/head/position", self.cal.head)
                 self.send("/tracking/trackers/head/rotation", (0, 0, 0))
-            if not self.head_sends and self.phase != "step":
+            if not self.head_sends:
                 beep(1300, 500)  # safe to relax
         out, sends, joints = {}, {}, {}
         drift = self.drift if self.cfg["drift"] and "head" not in self.cal.rest else None
-        if drift and self.phase != "step" and now - self.head_at < 0.5:
+        if drift and not self.still and now - self.head_at < 0.5:
             plain = {k: self.cal.joint(k, *self.cal.apply(k, *poses[k], DEFAULTS["nudge"])) for k in ("hip", "chest", "left_foot", "right_foot")
                      if k in poses and k in self.cal.rest}
             drift.update(now, self.head, plain, now - self.streamed_at)
@@ -821,7 +817,7 @@ class App:
             joints[role] = self.cal.joint(role, p, r)
             # A tracker on the headset stands in for the head itself. All others go out as they are.
             sends[role] = joints[role] if role == "head" else (p, r)
-        made = self.fill_in(now, joints, dt) if self.phase != "step" else {}
+        made = self.fill_in(now, joints, dt)
         for role, (p, r) in (sends | made).items():
             n = ROLES[role][0]
             self.send(f"/tracking/trackers/{n}/position", p)
@@ -854,7 +850,7 @@ class App:
                 "status": self.status, "steam": self.steam, "left": max(0, math.ceil(self.go_at - time.monotonic()))
                 if self.phase == "countdown" else 0,
                 "receiving": bool(self.received_at and time.monotonic() - self.received_at < 2),
-                "received": self.received, "drift": self.drift_status(), "ik": self.ik_status(), "estimated": self.estimated,
+                "received": self.received, "drift": self.drift_status(), "ik": self.ik_status(), "direction": self.direction_status(), "estimated": self.estimated,
                 "pcvr": self.pcvr.describe() if self.pcvr else ("", False), "phase": self.phase, "message": self.message,
                 "calibrated": self.cal is not None, "error": self.send_error, "sent": self.sent,
                 "hint": self.hint(),

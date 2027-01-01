@@ -22,7 +22,7 @@ for w in sorted(wheels.glob("*.whl")):
     with zipfile.ZipFile(w) as s:
         for n in s.namelist():
             if not n.endswith("/") and not any(n.endswith(k) if k[0] == "." and "/" not in k else k in n for k in NP_SKIP): z.writestr("lib/" + n, s.read(n))
-for f in ("pucklink.py", "link.py", "steam.py", "vec.py", "drift.py", "headset.py", "ik.py", "pcvr.py", "ui.html"): z.write(here / "app" / f, "app/" + f)
+for f in ("pucklink.py", "link.py", "steam.py", "vec.py", "drift.py", "align.py", "headset.py", "ik.py", "pcvr.py", "ui.html"): z.write(here / "app" / f, "app/" + f)
 dll = here / "driver/pucklink/bin/win64/driver_pucklink.dll"
 if not dll.exists(): sys.exit("Build the SteamVR driver first: driver/build.sh")
 for f in sorted((here / "driver/pucklink").rglob("*")):

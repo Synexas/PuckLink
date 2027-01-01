@@ -89,7 +89,7 @@ dialog::backdrop{background:#0c0914cc}
   <aside id="view"><canvas id="canvas" role="img" aria-label="Preview of your body from the tracker positions"></canvas><p class="small dim" id="viewnote"></p></aside>
 </div>
 
-<div id="count" hidden role="alertdialog" aria-label="Calibrating"><strong id="num"></strong><p id="cmsg" aria-live="assertive"></p><p class="dim small" id="chint">Hold the pose until the laptop beeps high: one long beep means done, two short ones mean take a step forward.</p><button class="btn" id="stop">Cancel</button></div>
+<div id="count" hidden role="alertdialog" aria-label="Calibrating"><strong id="num"></strong><p id="cmsg" aria-live="assertive"></p><p class="dim small" id="chint">Hold the pose until the laptop beeps high.</p><button class="btn" id="stop">Cancel</button></div>
 <dialog id="dlg" aria-labelledby="dtitle"><h2 id="dtitle"></h2><p class="dim small" id="dnote"></p><div id="dlist"></div><div class="row"><button class="btn" id="dclear">Leave empty</button><button class="btn" id="dik">Fill it in</button><button class="btn link" id="dclose">Close</button></div></dialog>
 
 <script>
@@ -142,7 +142,7 @@ const bodyHTML=()=>`<div class="body"><svg viewBox="0 0 470 430" fill="none" str
 const sizeHTML=()=>`<div class="fields">${field("height","Your height (cm)",'type="number" min="80" max="250"')}${field("hip_height","Hip tracker above floor (cm, 0 = automatic)",'type="number" min="0" max="180"')}${field("hip_forward","Hip tracker in front of your middle (cm, minus = behind)",'type="number" min="-30" max="30"')}${field("countdown","Countdown (seconds)",'type="number" min="3" max="60"')}</div>`;
 const poseHTML=()=>`<div class="choices" style="margin:0 0 14px">
   <button class="choice" data-set='{"pose":"tpose"}'><b>T-pose</b><span class="dim">Feet apart, arms straight out, palms down.</span></button>
-  <button class="choice" data-set='{"pose":"pencil"}'><b>Pencil T-pose</b><span class="dim">Feet together, arms straight out, palms down. Without elbow trackers, two short beeps then ask for one step forward.</span></button></div>`;
+  <button class="choice" data-set='{"pose":"pencil"}'><b>Pencil T-pose</b><span class="dim">Feet together, arms straight out, palms down.</span></button></div><p data-live="direction" role="status" style="margin:0 0 14px"></p>`;
 const driftHTML=()=>`<div class="card" data-when="share"><h2>${S.config.device==="pc"?"Headset position":"Drift correction"}</h2><label class="check" style="margin-top:0"><input type="checkbox" data-cfg="drift">${S.config.device==="pc"?"Share my headset and hand positions with the laptop":"Fix slow drift while I play"}</label>
   <p data-live="drift" role="status" style="margin:10px 0"></p><div class="row"><button class="btn" data-do="find" data-when="finder">Search for VRChat again</button><span class="small dim">${S.config.device==="pc"?"Needed for drift correction and for filling in missing body parts.":"Uses your headset's position from VRChat."} VRChat asks you to allow it the first time.</span></div></div>`;
 const IK={hip:"Hips",chest:"Waist and chest",left_elbow:"Left elbow",right_elbow:"Right elbow",left_knee:"Left knee",right_knee:"Right knee"};
@@ -205,7 +205,7 @@ function linkText(){
 function live(){
   const c=S.config,put=(n,t,cls)=>document.querySelectorAll(`[data-live="${n}"]`).forEach(e=>{if(e.textContent!==t)e.textContent=t;if(cls!==undefined)e.className=cls});
   put("link",...linkText());put("code",c.pc_code);put("hint",S.hint);put("url",S.url);
-  put("ik",S.ik[0],S.ik[1]?"ok":S.ik[0]==="Off"?"dim":"warn");put("drift",S.drift[0],S.drift[1]?"ok":c.drift?"warn":"dim");put("err",err||S.error);put("msg",S.message,S.calibrated&&S.phase==="streaming"?"ok":"dim");
+  put("direction",S.direction[0],S.direction[1]?"ok":"dim");put("ik",S.ik[0],S.ik[1]?"ok":S.ik[0]==="Off"?"dim":"warn");put("drift",S.drift[0],S.drift[1]?"ok":c.drift?"warn":"dim");put("err",err||S.error);put("msg",S.message,S.calibrated&&S.phase==="streaming"?"ok":"dim");
   for(const[k]of NUDGE)put("n_"+k,k==="yaw"?Math.round(c.nudge[k])+"°":Math.round(c.nudge[k]*100)+" cm");
   document.querySelectorAll("[data-when]").forEach(e=>{const w=e.dataset.when;e.hidden=w==="relay"?c.relay!=="quest":w==="steamvr"?c.relay!=="steamvr":w==="osc"?c.relay==="steamvr":w==="share"?c.device==="pc"&&c.relay==="steamvr":w==="phone"?!c.phone||!S.here:w==="finder"?!c.drift||c.device==="laptop"&&c.target==="pc":c.target!==w});
   document.querySelectorAll("[data-set]").forEach(e=>{const o=JSON.parse(e.dataset.set);e.setAttribute("aria-pressed",Object.entries(o).every(([k,v])=>c[k]===v))});
@@ -260,8 +260,8 @@ function draw(){
     $("alerts").textContent=S.status.startsWith("Error")?S.status:note&&Date.now()-noteAt<4000?note:"";$("alerts").className=S.status.startsWith("Error")?"bad":"dim";
     $("viewnote").textContent=S.calibrated?S.estimated.length?"Yellow: trackers. White: filled in. Drag to look around.":"Drag to look around.":"Calibrate to see yourself move here.";
   }
-  const busy=["countdown","holding","step"].includes(S.phase);$("count").hidden=!busy;
-  if(busy){$("chint").hidden=S.phase==="step";$("num").textContent=S.phase==="countdown"?S.left:"";$("cmsg").textContent=S.phase==="countdown"?`Stand in a T-pose${S.config.pose==="pencil"?" with your feet together":""}, palms down, and look straight ahead`:S.message;$("stop").textContent=S.phase==="step"?"Skip the step":"Cancel"}
+  const busy=["countdown","holding"].includes(S.phase);$("count").hidden=!busy;
+  if(busy){$("num").textContent=S.phase==="countdown"?S.left:"";$("cmsg").textContent=S.phase==="countdown"?`Stand in a T-pose${S.config.pose==="pencil"?" with your feet together":""}, palms down, and look straight ahead`:S.message}
   live();
 }
 

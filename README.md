@@ -52,9 +52,8 @@ VIVE Ultimate Trackers are not supported.
    **It receives the trackers**, and type its code into the laptop. The laptop saves that PC by name and
    reconnects by itself from then on.
 3. In VRChat, turn on **Action Menu > Options > OSC**.
-4. Press **Calibrate T-pose**, put your headset on and hold the pose until the long high beep.
-   With the pencil T-pose and no elbow trackers, two short high beeps mean: take one step straight forward and
-   bring your feet together again. That shows PuckLink exactly which way you face.
+4. Put your headset on and walk around normally for 10 to 20 seconds, so PuckLink learns which way you face. Then press
+   **Calibrate T-pose** and hold the pose until the long high beep. It doesn't matter where you look.
 5. In VRChat's Quick Menu press **Calibrate FBT**, T-pose again and pull both triggers.
 
 ## Vive Trackers in SteamVR (optional)
@@ -75,8 +74,13 @@ same PC.
 
 PuckLink moves the whole set of trackers as one solid piece. The hip tracker goes to hip height under your head, turned
 the way you face, and every other tracker follows with its real position and rotation. Set **Hip tracker above floor** in
-**Fit** if you know it. Your left and right trackers show which way you face, so stand with your feet level. Without a
-hip tracker, the lowest pair is used instead.
+**Fit** if you know it. Without a hip tracker, the lowest pair is
+used instead.
+
+Your direction comes from walking about. Your headset and your trackers follow the same path, so PuckLink turns one path
+until it fits the other. If you calibrate before walking, it asks you to walk afterwards and then corrects itself: do that
+before the full-body calibration in VRChat. This needs your headset's position, from VRChat or SteamVR. Without it,
+PuckLink goes by the line between your left and right trackers, so keep your feet level.
 
 ## Filling in missing body parts
 
@@ -161,7 +165,7 @@ python tests/test_core.py
 python tests/test_steamvr.py
 python tests/test_link.py
 python tests/test_drift.py
-python tests/test_pencil.py
+python tests/test_direction.py
 python tests/test_ik.py
 python tests/test_fill.py
 python tests/test_pcvr.py
@@ -175,6 +179,7 @@ python tests/test_pcvr.py
 |---|---|
 | `app/pucklink.py` | Reads trackers, calibrates, sends OSC, serves the interface |
 | `app/link.py` | Laptop-to-PC connection |
+| `app/align.py` | Finds which way you face from walking about |
 | `app/drift.py` | Drift correction |
 | `app/headset.py` | Receives headset and hand positions from VRChat (OSCQuery) |
 | `app/ik.py` | Works out body parts that have no tracker |
