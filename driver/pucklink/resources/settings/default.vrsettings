@@ -1,0 +1,6 @@
+{
+  "driver_pucklink": {
+    "enable": true,
+    "loadPriority": -1000
+  }
+}

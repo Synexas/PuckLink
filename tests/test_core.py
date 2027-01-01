@@ -27,9 +27,12 @@ for yaw in range(0,360,45):
     P={k:(Vec(*(W@np.array(b,float)+off)),Mat(W@M[k])) for k,b in v.Demo.BODY.items()}
     c=v.Calibration(P,cfg);T=ry(90)
     for k,b in v.Demo.BODY.items():
-        p,r=c.apply(k,*P[k],G);assert np.allclose(N(r),np.eye(3),atol=1e-9);assert abs(p[1]-v.ROLES[k][1]*1.7)<1e-9 and abs(p[2])<1e-9
+        p,r=c.apply(k,*P[k],G);J,R=c.joint(k,p,r);assert np.allclose(N(R),np.eye(3),atol=1e-9);assert abs(J[1]-v.ROLES[k][1]*1.7)<1e-9 and abs(J[2])<1e-9
+        assert np.allclose(N(r),M[k],atol=1e-9)  # the tracker's own rotation, only turned to face forward
+        assert np.allclose(N(p),np.array(b,float)+[0,.56*1.7-.95,-.1],atol=1e-9)  # hip on its mark, the rest exactly where they really are
+        r0=N(r)
         q,r=c.apply(k,Vec(*(W@(T@np.array(b,float)+[0,0,1])+off)),Mat(W@T@M[k]),G)
-        assert np.allclose(N(q),T@N(p)+[0,0,1],atol=1e-9);assert abs(v.unity_euler(r)[1]-90)<1e-6
+        g=np.array([0,.56*1.7-.95,-.1]);assert np.allclose(N(q),T@(N(p)-g)+[0,0,1]+g,atol=1e-9);assert np.allclose(N(r),T@r0,atol=1e-9)
 # bad poses
 def bad(ch,txt):
     B={k:(Vec(*b),Mat(np.eye(3))) for k,b in v.Demo.BODY.items()};ch(B)
@@ -94,8 +97,8 @@ v.time = time
 p = d / "keep.json"; a = v.App(True, p); a.update({"device": "laptop", "target": "pc", "height": 1.8, "setup_done": True}); pc = a.cfg["pc_code"]
 class Linked: connected = True; peer_name = "Gaming PC"; close = lambda s: None
 a.cfg["code"] = "7KQ2-M9XD-4TRA"; a.link = Linked(); a.remember(); a.remember(); a.cfg["code"] = "AAAA-BBBB-CCCC"; a.link.peer_name = "Other"; a.remember()
-j = json.loads(p.read_text()); j["foot_height"] = "junk"; j["roles"] = {"A": "hip", "B": "hip"}; p.write_text(json.dumps(j))
-b = v.App(True, p); assert b.cfg["code"] == "AAAA-BBBB-CCCC" and b.cfg["pc_code"] == pc and b.cfg["height"] == 1.8 and b.cfg["foot_height"] == .1 and b.cfg["key"] == a.cfg["key"]
+j = json.loads(p.read_text()); j["hip_height"] = "junk"; j["roles"] = {"A": "hip", "B": "hip"}; p.write_text(json.dumps(j))
+b = v.App(True, p); assert b.cfg["code"] == "AAAA-BBBB-CCCC" and b.cfg["pc_code"] == pc and b.cfg["height"] == 1.8 and b.cfg["hip_height"] == 0 and b.cfg["key"] == a.cfg["key"]
 assert [x["name"] for x in b.cfg["saved"]] == ["Other", "Gaming PC"], b.cfg["saved"]
 p.write_text("{half"); assert v.App(True, p).cfg["height"] == 1.7
 print("ALL OK")

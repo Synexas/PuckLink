@@ -1,6 +1,7 @@
 """Finding, starting and configuring SteamVR on Windows, so the person never edits a file."""
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -73,6 +74,67 @@ def running():
         k.CloseHandle(snap)
 
 
+DRIVER = Path(__file__).resolve().parent.parent / "driver" / "pucklink"
+DLL = Path("bin") / "win64" / "driver_pucklink.dll"
+
+
+def _paths_file():
+    base = Path(os.environ.get("LOCALAPPDATA", "")) if WIN else Path.home() / ".config"
+    return base / "openvr" / "openvrpaths.vrpath"
+
+
+def _ours(path):
+    return Path(path).name.lower() == "pucklink"
+
+
+def driver_status():
+    """Is PuckLink's own SteamVR driver installed, and is it this version's?"""
+    try:
+        listed = [Path(p) for p in json.loads(_paths_file().read_text("utf-8-sig")).get("external_drivers") or []
+                  if _ours(p)]
+        installed = bool(listed) and (listed[0] / DLL).exists()
+        return {"installed": installed,
+                "current": installed and (listed[0] / DLL).read_bytes() == (DRIVER / DLL).read_bytes()}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {"installed": False, "current": False}
+
+
+def set_driver(on, home):
+    """Installs or removes the driver. SteamVR keeps a list of extra driver folders, which is all this edits."""
+    if running():
+        raise ValueError("Close SteamVR first.")
+    paths = _paths_file()
+    target = Path(home) / "driver" / "pucklink"
+    try:
+        data = json.loads(paths.read_text("utf-8-sig"))
+        others = [p for p in data.get("external_drivers") or [] if not _ours(p)]
+        if on:
+            if target.exists():
+                shutil.rmtree(target)
+            shutil.copytree(DRIVER, target, copy_function=lambda a, b: Path(b).write_bytes(Path(a).read_bytes()))
+            # SteamVR blocks a driver after a crash, and would keep this one blocked after a reinstall.
+            settings = settings_file()
+            saved = read(settings)
+            if saved.get("driver_pucklink", {}).pop("blocked_by_safe_mode", None) is not None:
+                _save(settings, saved)
+        data["external_drivers"] = others + ([str(target)] if on else [])
+        _save(paths, data)
+        if not on and target.exists():
+            shutil.rmtree(target)
+    except FileNotFoundError:
+        raise ValueError("Open SteamVR once and close it again, then try this.")
+    except (ValueError, AttributeError, TypeError):
+        raise ValueError("SteamVR's list of drivers is damaged. Open and close SteamVR, then try again.")
+    except OSError as e:
+        raise ValueError(f"Windows wouldn't let PuckLink do that: {e}")
+
+
+def _save(path, data):
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(json.dumps(data, indent=3), "utf-8")
+    os.replace(temp, path)
+
+
 def read(path):
     return json.loads(path.read_text("utf-8-sig")) if path and path.exists() else {}
 
@@ -93,7 +155,7 @@ def status():
         "steam": bool(_registry(r"Software\Valve\Steam", "SteamPath")),
         "steamvr": bool(path) or _registry(r"Software\Valve\Steam\Apps\250820", "Installed") == 1,
         "opened": bool(path), "running": running(), "configured": configured(path),
-        "can_undo": bool(path and path.with_name(BACKUP).exists()),
+        "can_undo": bool(path and path.with_name(BACKUP).exists()), "driver": driver_status(),
     }
 
 
@@ -124,9 +186,7 @@ def configure(undo=False, path=None):
                 backup.write_text(json.dumps(data, indent=3), "utf-8")
             for section, keys in SETTINGS.items():
                 data.setdefault(section, {}).update(keys)
-        temp = path.with_name(path.name + ".tmp")
-        temp.write_text(json.dumps(data, indent=3), "utf-8")
-        os.replace(temp, path)
+        _save(path, data)
         if undo:
             backup.unlink()
     except json.JSONDecodeError:
@@ -135,7 +195,7 @@ def configure(undo=False, path=None):
         raise ValueError(f"Windows wouldn't let PuckLink change SteamVR's settings: {e}")
 
 
-def act(name):
+def act(name, home=None):
     links = {"get_steam": "https://store.steampowered.com/about/",
              "install": "steam://install/250820", "start": "steam://rungameid/250820"}
     if name in links:
@@ -150,5 +210,7 @@ def act(name):
         _run("taskkill", "/IM", "vrmonitor.exe")
     elif name in ("configure", "undo"):
         configure(undo=name == "undo")
+    elif name in ("driver_on", "driver_off"):
+        set_driver(name == "driver_on", home)
     else:
         raise ValueError("Unknown action")

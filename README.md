@@ -13,8 +13,10 @@ It also works over long distances: the trackers can be on one Wi-Fi and the PC r
 
 - One `PuckLink.exe`, with nothing else to install except SteamVR on the laptop
 - Guided setup, including running SteamVR without a headset
-- T-pose calibration that lines the trackers up with your body in VRChat, with your feet apart or together
-  (pencil T-pose)
+- Sends your trackers as they really are: calibrating only places the hip, and the others keep their real positions
+  around it
+- Calibrate in a T-pose with your feet apart or together (pencil T-pose)
+- Optional SteamVR driver, so a PC sees them as Vive Tracker 3.0s in any SteamVR game
 - Fills in hips, waist/chest, elbows and knees when you have no tracker there
 - Drift correction while you play, using your headset's position from VRChat
 - Direct, encrypted laptop-to-PC connection using a pairing code, even across different Wi-Fis
@@ -38,7 +40,8 @@ VIVE Ultimate Trackers are not supported.
 | VRChat runs on | Where to open PuckLink | Wi-Fi |
 |---|---|---|
 | Quest by itself | Laptop | Laptop and Quest on the same Wi-Fi |
-| Your PC | Laptop and PC | Laptop can be on a different Wi-Fi |
+| Your PC, over OSC | Laptop and PC | Laptop can be on a different Wi-Fi |
+| Your PC, as Vive Trackers in SteamVR | Laptop and PC | Laptop can be on a different Wi-Fi |
 | Quest by itself, through a PC | Laptop and PC | PC and Quest on the same Wi-Fi, laptop can be elsewhere |
 
 ## Getting started
@@ -53,6 +56,27 @@ VIVE Ultimate Trackers are not supported.
    With the pencil T-pose and no elbow trackers, two short high beeps mean: take one step straight forward and
    bring your feet together again. That shows PuckLink exactly which way you face.
 5. In VRChat's Quick Menu press **Calibrate FBT**, T-pose again and pull both triggers.
+
+## Vive Trackers in SteamVR (optional)
+
+By default the PC passes trackers to VRChat over OSC, with nothing to install. If you would rather have them show up as
+real trackers, for VRChat or any other SteamVR game:
+
+1. Open PuckLink on the PC and pick **Vive Trackers in SteamVR**.
+2. Close SteamVR and press **Install**. This copies PuckLink's driver into its own folder and adds it to SteamVR's list
+   of drivers. **Remove the driver** undoes both.
+3. Start SteamVR with your headset, and calibrate on the laptop with the headset on.
+4. Use the game's own full-body calibration. In VRChat you can leave OSC off.
+
+Each tracker appears as a Vive Tracker 3.0 with its body role already set. The driver only listens to PuckLink on the
+same PC.
+
+## How calibration works
+
+PuckLink moves the whole set of trackers as one solid piece. The hip tracker goes to hip height under your head, turned
+the way you face, and every other tracker follows with its real position and rotation. Set **Hip tracker above floor** in
+**Fit** if you know it. Your left and right trackers show which way you face, so stand with your feet level. Without a
+hip tracker, the lowest pair is used instead.
 
 ## Filling in missing body parts
 
@@ -126,6 +150,9 @@ uv run --no-project --with pip python -m pip download --no-deps --only-binary=:a
 uv run --no-project --python 3.12 build.py winpy/<the folder inside> wheels PuckLink.exe
 ```
 
+The SteamVR driver is already built in `driver/pucklink`. To rebuild it you need MinGW-w64 and Valve's
+[OpenVR SDK](https://github.com/ValveSoftware/openvr): `driver/build.sh openvr/headers`.
+
 ## Tests
 
 ```
@@ -137,6 +164,7 @@ python tests/test_drift.py
 python tests/test_pencil.py
 python tests/test_ik.py
 python tests/test_fill.py
+python tests/test_pcvr.py
 ```
 
 `test_core.py` needs ports 8777 and 9000 free, so close PuckLink and VRChat first.
@@ -150,6 +178,8 @@ python tests/test_fill.py
 | `app/drift.py` | Drift correction |
 | `app/headset.py` | Receives headset and hand positions from VRChat (OSCQuery) |
 | `app/ik.py` | Works out body parts that have no tracker |
+| `app/pcvr.py` | Feeds the SteamVR driver on the PC |
+| `driver/` | The SteamVR driver |
 | `app/steam.py` | Finds and configures SteamVR |
 | `app/vec.py` | 3D maths |
 | `app/ui.html` | The interface |

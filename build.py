@@ -22,7 +22,12 @@ for w in sorted(wheels.glob("*.whl")):
     with zipfile.ZipFile(w) as s:
         for n in s.namelist():
             if not n.endswith("/") and not any(n.endswith(k) if k[0] == "." and "/" not in k else k in n for k in NP_SKIP): z.writestr("lib/" + n, s.read(n))
-for f in ("pucklink.py", "link.py", "steam.py", "vec.py", "drift.py", "headset.py", "ik.py", "ui.html"): z.write(here / "app" / f, "app/" + f)
+for f in ("pucklink.py", "link.py", "steam.py", "vec.py", "drift.py", "headset.py", "ik.py", "pcvr.py", "ui.html"): z.write(here / "app" / f, "app/" + f)
+dll = here / "driver/pucklink/bin/win64/driver_pucklink.dll"
+if not dll.exists(): sys.exit("Build the SteamVR driver first: driver/build.sh")
+for f in sorted((here / "driver/pucklink").rglob("*")):
+    if f.is_file(): z.write(f, "driver/pucklink/" + f.relative_to(here / "driver/pucklink").as_posix())
+z.write(here / "driver/OPENVR_LICENSE.txt", "driver/OPENVR_LICENSE.txt")
 z.writestr("python312._pth", "python312.zip\nDLLs\nlib\napp\n"); z.close()
 # The compiled icon and version info are checked in. Rebuild them only where the tool exists.
 if shutil.which("x86_64-w64-mingw32-windres") and shutil.which("gcc"):
