@@ -43,7 +43,7 @@ VIVE Ultimate Trackers are not supported.
 
 ## Getting started
 
-1. Download `PuckLink.exe` from Releases and open it on the laptop. It isn't signed, so Windows may warn you:
+1. Download `PuckLink.exe` from [Releases](https://github.com/Synexas/PuckLink/releases) and open it on the laptop. It isn't signed, so Windows may warn you:
    choose **More info > Run anyway**.
 2. Pick **It has the trackers** and follow the setup. If you play through a PC, open PuckLink there too, pick
    **It receives the trackers**, and type its code into the laptop. The laptop saves that PC by name and
