@@ -9,6 +9,7 @@ On the PC it receives over the internet and hands the messages to VRChat or to a
 All maths happens in Unity/VRChat space: metres, left-handed, +Y up, +Z forward.
 """
 import argparse
+import gc
 import json
 import math
 import os
@@ -25,12 +26,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import steam
-from link import Link, new_code, split_frame, tidy_code
-from vec import Mat, Vec, mean, mean_rotation
+from link import Link, clean_name, new_code, own_ips, split_frame, tidy_code
+from drift import Drift, unity_matrix
+from headset import PARTS, Headset, find_vrchat, read_poses
+from ik import Body
+from vec import Mat, Vec, mean, mean_rotation, rot_y
 
 HERE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("PUCKLINK_DATA") or Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "PuckLink")
 WEB_PORT = 8777
+PHONE_PORT = 8778  # only open while phone control is switched on
 RATE = 72  # sends per second
 
 # role -> (VRChat tracker number, joint height as a fraction of body height)
@@ -42,11 +47,15 @@ ROLES = {
     "head": ("head", 0.870),  # optional tracker strapped to the Quest
 }
 PAIRS = [("left_foot", "right_foot"), ("left_knee", "right_knee"), ("left_elbow", "right_elbow")]
+# parts that can be estimated without a tracker. Knees are off until asked for.
+GUESSABLE = ("hip", "chest", "left_elbow", "right_elbow", "left_knee", "right_knee")
 HEAD_BONE = ROLES["head"][1]
 DEFAULTS = {
     "device": "", "setup_done": False, "pc_code": "", "relay": "here", "relay_ip": "",
     "target": "quest", "code": "", "ip": "", "port": 9000, "height": 1.70, "foot_height": 0.10, "foot_forward": 0.08,
     "countdown": 10, "snap": True, "align_head": True,
+    "pose": "tpose", "drift": True, **{f"ik_{k}": "knee" not in k for k in GUESSABLE},
+    "phone": False, "background": False, "saved": [],
     "nudge": {"x": 0.0, "y": 0.0, "z": 0.0, "yaw": 0.0}, "roles": {}, "key": "",
 }
 LIMITS = {"port": (1, 65535), "height": (0.8, 2.5), "foot_height": (0, 0.4),
@@ -54,12 +63,6 @@ LIMITS = {"port": (1, 65535), "height": (0.8, 2.5), "foot_height": (0, 0.4),
 
 
 # ---------------------------------------------------------------- maths
-
-def rot_y(deg):
-    a = math.radians(deg)
-    c, s = math.cos(a), math.sin(a)
-    return Mat([[c, 0, s], [0, 1, 0], [-s, 0, c]])
-
 
 def to_unity(m):
     """OpenVR 3x4 pose (right-handed, -Z forward) -> Unity position and rotation."""
@@ -84,8 +87,10 @@ class NotReady(Exception):
 class Calibration:
     """Maps tracker poses, captured in a T-pose, onto a body standing at the origin facing +Z."""
 
-    def __init__(self, poses, cfg):
+    def __init__(self, poses, cfg, forward=None):
+        """`forward`, if known, is the direction they face in tracker space. It beats the left-right line."""
         h = cfg["height"]
+        pencil = cfg["pose"] == "pencil"
         right = Vec(0, 0, 0)
         dirs = []
         for l, r in PAIRS:
@@ -98,9 +103,18 @@ class Calibration:
             raise NotReady("Need a left and right pair (feet, knees or elbows) to know which way you face.")
         if any(a.dot(b) < 0 for a in dirs for b in dirs):
             raise NotReady("Left and right look swapped on one pair. Check your assignments.")
-        if right.length() < 0.08:
-            raise NotReady("Left and right trackers are too close together. Stand with feet apart.")
-        self.turn = rot_y(-math.degrees(math.atan2(-right[2], right[0])))
+        if right.length() < (0.03 if pencil else 0.08):
+            raise NotReady("Left and right trackers are too close together to tell which way you face."
+                           + ("" if pencil else " Stand with your feet apart, or pick the pencil T-pose."))
+        # A short left-right line gives a shaky direction: 2 cm of error over 12 cm of feet is 10 degrees.
+        self.shaky = forward is None and right.length() < 0.5
+        facing = math.degrees(math.atan2(-right[2], right[0]))
+        if forward is not None:
+            walked = math.degrees(math.atan2(forward[0], forward[2]))
+            if abs((walked - facing + 180) % 360 - 180) > 60:
+                raise NotReady("That step didn't match the way your feet point.")
+            facing = walked
+        self.turn = rot_y(-facing)
 
         feet = [poses[k][0] for k in ("left_foot", "right_foot") if k in poses]
         if feet:
@@ -151,6 +165,18 @@ class SteamVR:
         self.vr = None
         self.retry = 0
         self.names = {}
+        self.battery, self.battery_at = {}, 0
+
+    def charge(self, openvr):
+        """Battery levels, 0 to 100. Some trackers don't report one."""
+        levels = {}
+        for i, (serial, _) in self.names.items():
+            try:
+                level = self.vr.getFloatTrackedDeviceProperty(i, openvr.Prop_DeviceBatteryPercentage_Float)
+                levels[serial] = round(100 * max(0.0, min(1.0, level)))
+            except openvr.OpenVRError:
+                pass
+        self.battery = levels
 
     def poll(self):
         """-> (status text, {serial: (pos, rot) or None if not tracking}, {serial: suggested role})"""
@@ -196,6 +222,9 @@ class SteamVR:
             role = kind.replace("vive_tracker_", "").replace("waist", "hip")
             if role in ROLES:
                 hints[serial] = role
+        if time.monotonic() - self.battery_at > 15:
+            self.battery_at = time.monotonic()
+            self.charge(openvr)
         return f"SteamVR connected, {len(out)} tracker(s) found", out, hints
 
     def close(self):
@@ -236,10 +265,11 @@ class Demo:
 
 # ---------------------------------------------------------------- app
 
-def osc(address, xyz):
+def osc(address, values):
     def pad(b):
         return b + b"\0" * (4 - len(b) % 4)
-    return pad(address.encode()) + pad(b",fff") + struct.pack(">3f", *map(float, xyz))
+    return (pad(address.encode()) + pad(b"," + b"f" * len(values))
+            + struct.pack(f">{len(values)}f", *map(float, values)))
 
 
 def osc_chat(text):
@@ -271,7 +301,7 @@ def clean_config(new, old):
             if not lo <= v <= hi:
                 raise ValueError(f"{k.replace('_', ' ')} must be between {lo} and {hi}")
             cfg[k] = int(v) if k in ("port", "countdown") else v
-    for k in ("snap", "align_head", "setup_done"):
+    for k in ("snap", "align_head", "setup_done", "drift", "phone", "background", *(f"ik_{k}" for k in GUESSABLE)):
         if k in new:
             cfg[k] = bool(new[k])
     if new.get("target") in ("quest", "pc"):
@@ -280,6 +310,8 @@ def clean_config(new, old):
         cfg["code"] = tidy_code(new["code"])
     if new.get("device") in ("", "laptop", "pc"):
         cfg["device"] = new["device"]
+    if new.get("pose") in ("tpose", "pencil"):
+        cfg["pose"] = new["pose"]
     if new.get("relay") in ("here", "quest"):
         cfg["relay"] = new["relay"]
     if "pc_code" in new:
@@ -302,6 +334,8 @@ def clean_config(new, old):
             if not math.isfinite(v):
                 raise ValueError("Bad nudge value")
             cfg["nudge"][k] = max(-180.0, min(180.0, v)) if k == "yaw" else max(-1.0, min(1.0, v))
+    if "saved" in new:
+        cfg["saved"] = [{"name": clean_name(d["name"]), "code": tidy_code(d["code"])} for d in new["saved"][:8]]
     if "roles" in new:
         roles = {str(s): r for s, r in new["roles"].items() if r in ROLES or r == "off"}
         used = [r for r in roles.values() if r != "off"]
@@ -318,12 +352,18 @@ class App:
         self.cfg = json.loads(json.dumps(DEFAULTS))
         if config.exists():
             try:
-                saved = json.loads(config.read_text("utf-8"))
-                self.cfg = clean_config(saved, self.cfg)
-                self.cfg["key"] = str(saved.get("key", ""))
-            except (ValueError, TypeError, AttributeError) as e:
+                saved = dict(json.loads(config.read_text("utf-8")))
+            except (OSError, ValueError, TypeError) as e:
                 log(f"Ignoring unreadable settings: {e}")
-        self.cfg["key"] = self.cfg["key"] or f"{secrets.randbelow(10**6):06d}"
+                saved = {}
+            for k, v in saved.items():  # one at a time, so a single bad value can't lose the rest
+                try:
+                    self.cfg = clean_config({k: v}, self.cfg)
+                except (ValueError, TypeError, AttributeError, KeyError) as e:
+                    log(f"Ignoring setting {k}: {e}")
+            self.cfg["key"] = str(saved.get("key", ""))
+        if len(self.cfg["key"]) < 20:  # also replaces the short keys of early versions
+            self.cfg["key"] = secrets.token_urlsafe(16)
         self.cfg["pc_code"] = self.cfg["pc_code"] or new_code()
         self.save()
         self.cal = None
@@ -337,6 +377,16 @@ class App:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.batch = []
         self.received = self.received_at = 0
+        self.head, self.head_at = None, 0      # newest headset pose from VRChat
+        self.hands = {}                        # side -> (position, rotation, when)
+        self.passed = {}
+        self.headset = None
+        self.drift = None                      # also holds how headset space lines up with body space
+        self.body = None
+        self.estimated = []
+        self.still = None                      # the captured pose, while waiting for the pencil step
+        self.step_path = deque()
+        self.calibrated_at = self.streamed_at = 0
         self.steam = {}
         self.link = self.linked_to = None
         self.connect()
@@ -345,7 +395,9 @@ class App:
         self.running = True
 
     def save(self):
-        self.path.write_text(json.dumps(self.cfg, indent=2), "utf-8")
+        temp = self.path.with_suffix(".tmp")  # swapped in whole, so a crash can't leave half a file
+        temp.write_text(json.dumps(self.cfg, indent=2), "utf-8")
+        os.replace(temp, self.path)
 
     def connect(self):
         """Open or close the laptop-PC link to match the settings."""
@@ -359,9 +411,56 @@ class App:
             if self.link:
                 self.link.close()
             self.link, self.linked_to = (Link(*want, self.deliver) if want else None), want
+        # VRChat shares the headset's position with whichever computer is next to it on the network.
+        listen = (c["drift"] or self.guesses() and c["device"] == "laptop") and (c["device"] == "pc" or c["device"] == "laptop" and c["target"] == "quest" and c["ip"])
+        if listen and not self.headset:
+            try:
+                self.headset = Headset(own_ips, self.on_poses, self.trusted, log)
+            except OSError as e:
+                log(f"Headset listener: {e}")
+        elif self.headset and not listen:
+            self.headset.close()
+            self.headset = None
+
+    def trusted(self, ip):
+        """Headset data is only believed from the computer or Quest that runs VRChat."""
+        c = self.cfg
+        if c["device"] == "pc" and c["relay"] == "here":
+            return ip == "127.0.0.1" or ip in own_ips()
+        return ip == (c["relay_ip"] if c["device"] == "pc" else c["ip"])
+
+    def guesses(self):
+        """Body parts to estimate when they have no tracker."""
+        return {k for k in GUESSABLE if self.cfg[f"ik_{k}"]}
+
+    def on_poses(self, poses):
+        """Headset and hands, from VRChat directly or through the PC."""
+        now = time.monotonic()
+        if self.cfg["device"] == "pc":
+            fresh = {k: v for k, v in poses.items() if now - self.passed.get(k, 0) > 1 / 90}
+            self.passed.update(dict.fromkeys(fresh, now))
+            if "head" in fresh:
+                self.head_at = now
+            if self.link and fresh:
+                self.link.send_frame([osc(PARTS[k], v) for k, v in fresh.items()])
+            return
+        for k, v in poses.items():
+            pose = Vec(*v[:3]), unity_matrix(*v[3:])
+            if k == "head":
+                self.head, self.head_at = pose, now
+            else:
+                self.hands[k] = (*pose, now)
 
     def deliver(self, body):
-        """PC side: pass tracker messages on to VRChat here, or to a Quest on this Wi-Fi."""
+        """PC side: pass tracker messages on to VRChat here, or to a Quest on this Wi-Fi.
+        Laptop side: the headset's position, coming back from the PC."""
+        if self.cfg["device"] != "pc":
+            i = 0
+            while i + 2 <= len(body):
+                n = struct.unpack(">H", body[i:i + 2])[0]
+                self.on_poses(read_poses(body[i + 2:i + 2 + n]))
+                i += 2 + n
+            return
         host = "127.0.0.1" if self.cfg["relay"] == "here" else self.cfg["relay_ip"]
         for m in split_frame(body, TEST_MESSAGE):
             if not host:
@@ -374,18 +473,89 @@ class App:
             except OSError as e:
                 self.send_error = f"Can't pass trackers on: {e}"
 
+    def remember(self):
+        """Laptop: save a PC by name the first time it connects."""
+        link, c = self.link, self.cfg
+        if c["device"] == "laptop" and link and link.connected and link.peer_name:
+            entry = {"name": link.peer_name, "code": c["code"]}
+            if entry not in c["saved"]:
+                c["saved"] = [entry] + [d for d in c["saved"]
+                                        if d["code"] != entry["code"] and d["name"] != entry["name"]][:7]
+                self.save()
+
+    def find_quest(self):
+        ips = own_ips()
+        found = find_vrchat(ips) if ips else []
+        if not found:
+            raise ValueError("No Quest found. Open VRChat on it, turn on OSC, use the same Wi-Fi, and allow "
+                             "PuckLink (Python) in Windows Firewall.")
+        self.update({"relay_ip" if self.cfg["device"] == "pc" else "ip": found[0]})
+        return found
+
     def update(self, new):
         with self.lock:
             before, device = self.cfg["roles"], self.cfg["device"]
             self.cfg = clean_config(new, self.cfg)
             if device != self.cfg["device"]:
-                self.cal, self.phase, self.message = None, "idle", "Not calibrated yet"
+                self.cal, self.drift, self.phase, self.message = None, None, "idle", "Not calibrated yet"
+                self.head_at = 0
                 self.trackers, self.output = {}, {}
+            if device != self.cfg["device"]:
+                self.drift = self.body = None
             if self.cal and before != self.cfg["roles"]:
                 self.cal = None
                 self.phase, self.message = "idle", "Assignments changed. Calibrate again."
             self.save()
             self.connect()
+
+    def drift_status(self):
+        """-> (text, looks healthy)"""
+        c = self.cfg
+        if not c["drift"]:
+            return "Off", False
+        if c["device"] == "pc":
+            return (self.headset.describe() if self.headset else "Starting"), time.monotonic() - self.head_at < 2
+        if self.cal and "head" in self.cal.rest:
+            return "Your headset tracker already keeps everything lined up.", True
+        used = set(c["roles"].values())
+        if self.trackers and not ({"hip", "chest"} & used or {"left_foot", "right_foot"} <= used):
+            return "Needs a hip or chest tracker, or both feet.", False
+        return self.waiting() or (self.drift.describe(), not self.drift.lost)
+
+    def waiting(self):
+        """What the headset features still need, or None when they can run."""
+        if time.monotonic() - self.head_at > 2:
+            if self.cfg["target"] == "pc":
+                return "Waiting for your PC to get the headset's position. Check PuckLink there.", False
+            return (self.headset.describe() if self.headset else "Enter your Quest's address first."), False
+        if not self.cal:
+            return "Receiving your headset's position. Calibrate to start.", True
+        if not self.drift:
+            return "Receiving your headset's position. Calibrate again to start.", False
+        return None
+
+    def ik_status(self):
+        """-> (text, looks healthy)"""
+        wants = self.guesses()
+        if not wants or self.cfg["device"] == "pc":
+            return "Off", False
+        wait = self.waiting()
+        if wait:
+            return wait
+        if self.estimated:
+            names = {"hip": "hips", "chest": "waist and chest"}
+            text = "Filling in: " + ", ".join(names.get(k, k.replace("_", " ")) for k in GUESSABLE
+                                              if k in self.estimated) + "."
+            if not self.body.rest and any("elbow" in k for k in wants - set(self.cal.rest)):
+                text += " For elbows, hold your controllers and calibrate again."
+            return text, True
+        if wants <= set(self.cal.rest):
+            return "Nothing to fill in. Your trackers cover these parts.", True
+        return "Needs both feet trackers, and your controllers for elbows.", False
+
+    def find_headset(self):
+        if self.headset:
+            self.headset.again.set()
 
     def start_calibration(self):
         if self.cfg["device"] != "laptop":
@@ -399,8 +569,8 @@ class App:
 
     def cancel(self):
         with self.lock:
+            self.message = "Skipped the step, so your direction may be a little off." if self.phase == "step" else "Cancelled"
             self.phase = "streaming" if self.cal else "idle"
-            self.message = "Cancelled"
 
     def send(self, address, xyz):
         if self.cfg["target"] == "pc":
@@ -472,7 +642,9 @@ class App:
                     v = (p[0] - old).length() / max(now - t, .001)
                     self.moving[s] = (p[0], speed * .9 + v * .1, now)
             poses = self.poses()
-            if self.phase in ("countdown", "holding"):
+            if self.phase == "step":
+                self.forward_step(now, poses)
+            elif self.phase in ("countdown", "holding"):
                 self.calibrate_step(now, poses)
             if self.cal:
                 self.stream(now, poses)
@@ -484,7 +656,7 @@ class App:
                 if left != self.last_tick:
                     self.last_tick = left
                     beep(700, 120)
-                self.message = f"Stand in a T-pose, facing forward: {left}"
+                self.message = f"Stand in a T-pose{' with your feet together' if self.cfg['pose'] == 'pencil' else ''}, facing forward: {left}"
                 return
             self.phase = "holding"
             self.window.clear()
@@ -524,12 +696,74 @@ class App:
         except NotReady as e:
             self.message = str(e)
             return
-        self.phase, self.message = "streaming", "Calibrated. Streaming to VRChat."
+        self.start_drift(now)
+        self.calibrated_at = now
+        if self.cfg["pose"] == "pencil" and self.cal.shaky:
+            self.still, self.step_path = still, deque()
+            self.phase, self.message = "step", "Hold still..."
+        else:
+            self.phase, self.message = "streaming", "Calibrated. Streaming to VRChat."
         self.cfg["nudge"] = dict(DEFAULTS["nudge"])
         self.save()
         # VRChat treats head rotation as a one-off alignment if nothing follows within 300 ms.
         # Send twice, well apart, because UDP can drop a packet.
         self.head_sends = [now, now + 0.8]
+
+    def start_drift(self, now):
+        self.drift = self.body = None
+        if self.head and now - self.head_at < 0.5:
+            try:
+                self.drift = Drift(self.head, self.cfg["height"])
+                self.body = Body(self.cfg["height"], {side: self.drift.place(pose)[1]
+                                                      for side, (*pose, when) in self.hands.items() if now - when < 0.5})
+            except ValueError as e:
+                log(str(e))
+
+    def forward_step(self, now, poses):
+        """Pencil pose, no wide pair: one step forward shows exactly which way they face."""
+        if now - self.calibrated_at < 1.2:  # still sending the headset line-up; they hold the pose
+            return
+        if not self.step_path:
+            beep(1300, 120)
+            threading.Timer(0.25, beep, (1300, 120)).start()
+        self.message = "Now take one step straight forward and bring your feet together again"
+        body = [k for k in self.still if k not in ("head", "left_elbow", "right_elbow") and k in poses]
+        done = None
+        if body and len(body) == len([k for k in self.still if k not in ("head", "left_elbow", "right_elbow")]):
+            move = mean(poses[k][0] - self.still[k][0] for k in body)
+            move[1] = 0
+            self.step_path.append((now, move))
+            while now - self.step_path[0][0] > 0.6:
+                self.step_path.popleft()
+            steady = now - self.step_path[0][0] > 0.5 and all((m - move).length() < 0.03 for _, m in self.step_path)
+            if steady and move.length() > 0.3:
+                done = move
+        elif not self.step_path:
+            self.step_path.append((now, Vec(0, 0, 0)))
+        if done is None and now - self.calibrated_at < 20:
+            return
+        self.phase, self.message = "streaming", "Calibrated. Streaming to VRChat."
+        if done is None:
+            self.message = "Calibrated without the step, so your direction may be a little off."
+        else:
+            if self.drift and now - self.head_at < 0.5:  # the headset saw the step too: no need to walk straight
+                seen = self.drift.local(self.head)
+                if math.hypot(seen[0], seen[2]) > 0.2:
+                    done = rot_y(-math.degrees(math.atan2(seen[0], seen[2]))) @ done
+            try:
+                self.cal = Calibration(self.still, self.cfg, done)
+            except NotReady as e:
+                self.message = f"{e} It was ignored. If you face backwards, left and right are swapped."
+        beep(1300, 500)
+
+    def fill_in(self, now, real, dt):
+        """Estimates the wanted parts that have no tracker. An assigned tracker that is briefly out of
+        sight still counts as having one, so VRChat doesn't see it jump to a guess and back."""
+        wants = self.guesses() - set(self.cal.rest)
+        if not (wants and self.body and now - self.head_at < 0.3):
+            return {}
+        hands = {side: self.drift.place(pose) for side, (*pose, when) in self.hands.items() if now - when < 0.3}
+        return self.body.solve(self.drift.neck(self.head), self.drift.place(self.head)[1], real, hands, wants, dt)
 
     def stream(self, now, poses):
         if "head" not in self.cal.rest and self.head_sends and now >= self.head_sends[0]:
@@ -537,18 +771,29 @@ class App:
             if self.cfg["align_head"]:
                 self.send("/tracking/trackers/head/position", self.cal.head)
                 self.send("/tracking/trackers/head/rotation", (0, 0, 0))
-            if not self.head_sends:
+            if not self.head_sends and self.phase != "step":
                 beep(1300, 500)  # safe to relax
-        out = {}
+        out, real = {}, {}
+        drift = self.drift if self.cfg["drift"] and "head" not in self.cal.rest else None
+        if drift and self.phase != "step" and now - self.head_at < 0.5:
+            plain = {k: self.cal.apply(k, *poses[k], DEFAULTS["nudge"]) for k in ("hip", "chest", "left_foot", "right_foot")
+                     if k in poses and k in self.cal.rest}
+            drift.update(now, self.head, plain, now - self.streamed_at)
+        dt, self.streamed_at = min(max(now - self.streamed_at, 0), 0.2), now
         for role, (pos, rot) in poses.items():
             if role not in self.cal.rest:
                 continue
             p, r = self.cal.apply(role, pos, rot, self.cfg["nudge"])
+            if drift:
+                p, r = drift.apply(p, r)
+            real[role] = p, r
+        made = self.fill_in(now, real, dt) if self.phase != "step" else {}
+        for role, (p, r) in (real | made).items():
             n = ROLES[role][0]
             self.send(f"/tracking/trackers/{n}/position", p)
             self.send(f"/tracking/trackers/{n}/rotation", unity_euler(r))
             out[role] = [round(float(v), 3) for v in p]
-        self.output = out
+        self.output, self.estimated = out, sorted(made)
         if self.batch:
             if self.link:
                 self.link.send_frame(self.batch)
@@ -563,7 +808,9 @@ class App:
             except Exception as e:  # keep streaming through a bad frame, but show it
                 self.status = f"Error: {type(e).__name__}: {e}"
                 time.sleep(0.5)
-            nxt = max(nxt + 1 / RATE, time.perf_counter() - 0.05)
+            # Full speed only while it matters. Receiving, or waiting for SteamVR, needs far less.
+            rate = RATE if self.cal or self.phase != "idle" else 30 if self.trackers else 5
+            nxt = max(nxt + 1 / rate, time.perf_counter() - 0.05)
             time.sleep(max(0, nxt - time.perf_counter()))
         self.source.close()
 
@@ -573,18 +820,18 @@ class App:
                 "status": self.status, "steam": self.steam, "left": max(0, math.ceil(self.go_at - time.monotonic()))
                 if self.phase == "countdown" else 0,
                 "receiving": bool(self.received_at and time.monotonic() - self.received_at < 2),
-                "received": self.received, "phase": self.phase, "message": self.message,
+                "received": self.received, "drift": self.drift_status(), "ik": self.ik_status(), "estimated": self.estimated, "phase": self.phase, "message": self.message,
                 "calibrated": self.cal is not None, "error": self.send_error, "sent": self.sent,
                 "hint": self.hint(),
                 "link": self.link.describe() if self.link else "",
                 "linked": bool(self.link and self.link.connected),
-                "trackers": [{"serial": s, "ok": p is not None,
+                "trackers": [{"serial": s, "ok": p is not None, "battery": getattr(self.source, "battery", {}).get(s),
                               "speed": round(self.moving[s][1], 3) if s in self.moving else 0}
                              for s, p in sorted(self.trackers.items())],
                 "output": self.output if self.cal else {},
                 "head": [float(v) for v in self.cal.head] if self.cal else None,
                 "config": {k: v for k, v in self.cfg.items() if k != "key"},
-                "url": f"http://{lan_ip()}:{WEB_PORT}/?k={self.cfg['key']}",
+                "url": f"http://{lan_ip()}:{PHONE_PORT}/?k={self.cfg['key']}",
             }
 
 
@@ -603,6 +850,9 @@ def make_handler(app, window=None):
     page = (HERE / "ui.html").read_bytes()
 
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"  # keeps one connection open instead of a new thread per update
+        timeout = 90
+
         def log_message(self, *a):
             pass
 
@@ -617,15 +867,36 @@ def make_handler(app, window=None):
             self.end_headers()
             self.wfile.write(body)
 
+        def view(self):
+            s = {**app.state(), "here": self.here()}
+            if not s["here"]:  # the phone page isn't encrypted, so pairing codes stay off it
+                s["config"].update(code="hidden" if s["config"]["code"] else "", pc_code="shown on the computer", saved=[])
+            return s
+
         def here(self):
             return self.client_address[0] == "127.0.0.1"
 
         def allowed(self):
+            if not self.here() and not app.cfg["phone"]:  # a phone still connected from before
+                self.close_connection = True
+                self.reply(403, {"error": "Phone control is switched off on the computer."})
+                return False
             if secrets.compare_digest(self.headers.get("X-Key", "").encode(), app.cfg["key"].encode()):
                 return True
             time.sleep(0.5)
             self.reply(403, {"error": "Wrong or missing key. Use the full address shown on the laptop."})
             return False
+
+        def goodbye(self):
+            """Sent as the page closes. Browsers only let that carry a body, so the key is in there."""
+            try:
+                body = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length", 0)), 1000)))
+                known = secrets.compare_digest(str(body["key"]).encode(), app.cfg["key"].encode())
+            except (ValueError, KeyError, TypeError):
+                known = False
+            if known and window and self.here():
+                window.leaving(str(body.get("page", "")), False)
+            self.reply(200 if known else 403, {})
 
         def do_GET(self):
             path = self.path.split("?")[0]
@@ -635,39 +906,49 @@ def make_handler(app, window=None):
                 if self.allowed():
                     if window and self.here():
                         window.seen(self.headers.get("X-Page", ""))
-                    self.reply(200, {**app.state(), "here": self.here()})
+                    self.reply(200, self.view())
             else:
                 self.reply(404, {"error": "Not found"})
 
         def do_POST(self):
+            if self.path == "/api/bye":
+                return self.goodbye()
             if not self.allowed():
+                self.close_connection = True  # the body was never read
                 return
             try:
                 size = int(self.headers.get("Content-Length", 0))
                 if not 0 <= size <= 20000:
+                    self.close_connection = True
                     raise ValueError("Request too large")
                 body = json.loads(self.rfile.read(size) or b"{}")
                 if self.path == "/api/config":
+                    if not self.here() and {"code", "pc_code", "phone", "saved", "background"} & set(body):
+                        return self.reply(403, {"error": "Do this on the computer itself, not from a phone."})
                     app.update(body)
                 elif self.path == "/api/calibrate":
                     app.start_calibration()
                 elif self.path == "/api/test":
                     app.test()
+                elif self.path == "/api/find-quest":
+                    return self.reply(200, {**self.view(), "found": app.find_quest()})
+                elif self.path == "/api/find-headset":
+                    app.find_headset()
                 elif self.path == "/api/new-code":
                     app.update({"pc_code": new_code()})
-                elif self.path in ("/api/steam", "/api/bye", "/api/quit"):
+                elif self.path in ("/api/steam", "/api/quit"):
                     if not self.here():
                         return self.reply(403, {"error": "Do this on the computer itself, not from a phone."})
                     if self.path == "/api/steam":
                         steam.act(str(body.get("do")))
                         app.steam = steam.status()
                     elif window:
-                        window.leaving(self.headers.get("X-Page", ""), self.path == "/api/quit")
+                        window.leaving(self.headers.get("X-Page", ""), True)
                 elif self.path == "/api/cancel":
                     app.cancel()
                 else:
                     return self.reply(404, {"error": "Not found"})
-                self.reply(200, {**app.state(), "here": self.here()})
+                self.reply(200, self.view())
             except (ValueError, TypeError, AttributeError) as e:
                 self.reply(400, {"error": str(e)})
 
@@ -691,6 +972,7 @@ class Window:
     def __init__(self):
         self.quiet = -60  # seconds since the page last spoke to us, with a grace period at the start
         self.left, self.quit = None, False
+        self.browser, self.opened = None, 0
 
     def seen(self, page):
         if page != self.left:  # a reload shows up as a new page, which cancels the goodbye
@@ -700,11 +982,26 @@ class Window:
         self.left, self.quiet = page, 0
         self.quit = self.quit or quit_now
 
-    def watch(self):
-        """Returns when the window is gone. Counts ticks, not clock time, so sleep doesn't end it."""
+    def watch(self, stay=lambda: False):
+        """Returns when the window is gone. Counts ticks, not clock time, so sleep doesn't end it.
+        While stay() is true, a closed window doesn't count: PuckLink runs on without one."""
         while not self.quit:
             time.sleep(1)
             self.quiet += 1
+            self.opened += 1
+            if stay():
+                if self.browser and self.browser.poll() is not None:
+                    self.browser = None
+                self.quiet = min(self.quiet, 0)
+                self.left = None
+                continue
+            # The window's own process ending is the surest sign. One that ends at once only handed the
+            # page over to a browser that was already running, so that doesn't count.
+            if self.browser and self.browser.poll() is not None:
+                if self.opened > 8 and self.quiet > 2:
+                    return
+                if self.opened <= 8:
+                    self.browser = None
             # A minimised window may only check in once a minute, so wait well past that.
             if self.quiet > (4 if self.left else 180):
                 return
@@ -712,17 +1009,20 @@ class Window:
 
 def open_window(url):
     args = [f"--app={url}", f"--user-data-dir={DATA / 'window'}", "--window-size=1180,800",
-            "--no-first-run", "--no-default-browser-check", "--disable-background-mode", "--disable-sync"]
+            "--no-first-run", "--no-default-browser-check", "--disable-background-mode", "--disable-sync",
+            # a window that only ever shows one local page doesn't need the rest of the browser
+            "--disable-extensions", "--disable-background-networking", "--disable-component-update",
+            "--disable-default-apps", "--renderer-process-limit=1", "--disk-cache-size=1048576"]
     for root in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"):
         for exe in (r"Microsoft\Edge\Application\msedge.exe", r"Google\Chrome\Application\chrome.exe"):
             path = Path(os.environ.get(root, "")) / exe
             if os.environ.get(root) and path.exists():
                 try:
-                    subprocess.Popen([str(path), *args])
-                    return
+                    return subprocess.Popen([str(path), *args])
                 except OSError as e:
                     log(f"Couldn't open {path}: {e}")
     webbrowser.open(url)
+    return None
 
 
 def alert(text):
@@ -750,6 +1050,23 @@ def already_open(key):
         return False
 
 
+def watch_phone(app, window):
+    """Opens the page to other devices only while phone control is switched on."""
+    server = None
+    while app.running:
+        if app.cfg["phone"] and not server:
+            try:
+                server = Server(("0.0.0.0", PHONE_PORT), make_handler(app, window))
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+            except OSError as e:
+                log(f"Phone control: {e}")
+        elif server and not app.cfg["phone"]:
+            server.shutdown()
+            server.server_close()
+            server = None
+        time.sleep(0.5)
+
+
 def watch_steam(app):
     while app.running:
         if app.cfg["device"] == "laptop":
@@ -757,6 +1074,8 @@ def watch_steam(app):
                 app.steam = steam.status()
             except Exception as e:
                 log(f"SteamVR check failed: {e}")
+        with app.lock:
+            app.remember()
         time.sleep(2)
 
 
@@ -770,20 +1089,23 @@ def main():
     url = f"http://127.0.0.1:{WEB_PORT}/?k={app.cfg['key']}"
     window = Window()
     try:
-        server = Server(("0.0.0.0", WEB_PORT), make_handler(app, window))
+        server = Server(("127.0.0.1", WEB_PORT), make_handler(app, window))
     except OSError:
         if already_open(app.cfg["key"]):
             open_window(url)
         else:
             alert(f"Another program is using port {WEB_PORT}, so PuckLink can't start.")
         os._exit(0)
-    for job in (server.serve_forever, app.loop, lambda: watch_steam(app)):
+    gc.collect()
+    gc.freeze()  # everything loaded so far stays for good, so don't keep re-checking it
+    for job in (server.serve_forever, app.loop, lambda: watch_steam(app),
+                lambda: watch_phone(app, window)):
         threading.Thread(target=job, daemon=True).start()
     if a.no_window:
         print(url, flush=True)
         threading.Event().wait()
-    open_window(url)
-    window.watch()
+    window.browser = open_window(url)
+    window.watch(lambda: app.cfg["background"])
     app.running = False
     time.sleep(0.3)  # let the tracker loop let go of SteamVR
     os._exit(0)

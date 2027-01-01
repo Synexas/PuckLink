@@ -46,6 +46,7 @@ steam.configure(path=f);steam.configure(path=f);assert steam.configured(f);asser
 # SteamVR source with fake runtime
 class VR:
     def pollNextEvent(s,e):return False
+    def getFloatTrackedDeviceProperty(s,i,p):return .42
     def getTrackedDeviceClass(s,i):return openvr.TrackedDeviceClass_GenericTracker if i in(1,2) else 0
     def getStringTrackedDeviceProperty(s,i,p):return "LHR-%d"%i if p==openvr.Prop_SerialNumber_String else ("vive_tracker_waist" if i==1 else "vive_tracker_left_foot")
     def getDeviceToAbsoluteTrackingPose(s,o,t,out):
@@ -57,7 +58,7 @@ class VR:
         for i in range(64): out[i]=a[i]
         return out
 s=v.SteamVR();s.vr=VR();st,o,h=s.poll();assert h=={"LHR-1":"hip","LHR-2":"left_foot"} and o["LHR-2"] is None and np.allclose(N(o["LHR-1"][0]),[0,0,2]);print(st)
-print(v.SteamVR().poll()[0])
+assert s.battery=={"LHR-1":42,"LHR-2":42};print(v.SteamVR().poll()[0])
 # end to end over UDP + HTTP
 rxs=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);rxs.bind(('127.0.0.1',9000));got=[]
 def rd():
@@ -74,4 +75,27 @@ api('/api/config',{"device":"laptop","ip":"127.0.0.1","countdown":3});time.sleep
 time.sleep(6.5);s=api('/api/state');print(s['message'],s['output'])
 head=[g for g in got if 'head' in g[1]];print('head',[(round(g[0]-got[0][0],2),g[1],g[2]) for g in head])
 n=[g for g in got if g[1].endswith('/1/position')];print('rate',len(n)/(n[-1][0]-n[0][0]),sorted({g[1] for g in got}))
+# quitting: the browser ends, the page says goodbye, or a reload changes its mind
+class Proc:
+    code = None
+    def poll(self): return self.code
+def ends(w, limit):
+    t = threading.Thread(target=w.watch, daemon=True); t.start(); t.join(limit); return not t.is_alive()
+v.time = type("Fast", (), {**{k: getattr(time, k) for k in dir(time) if not k.startswith("_")}, "sleep": staticmethod(lambda s: time.sleep(s / 50))})
+w = v.Window(); w.seen("a"); w.browser = Proc(); assert not ends(w, .5); w.browser.code = 0; time.sleep(.3); assert w.opened > 8 and ends(w, .3)
+w = v.Window(); w.seen("a"); w.browser = Proc(); w.browser.code = 0; assert not ends(w, .5)  # handed over, still open
+w.leaving("a", False); w.seen("b"); assert not ends(w, .5); w.leaving("b", False); w.seen("b"); assert ends(w, .5)
+v.time = time
+# left running on purpose: a closed window doesn't end it, Quit does
+v.time = type("Fast", (), {"sleep": staticmethod(lambda s: time.sleep(s / 50))}); w = v.Window(); w.leaving("a", False)
+t = threading.Thread(target=w.watch, args=(lambda: True,), daemon=True); t.start(); t.join(.5); assert t.is_alive(); w.quit = True; t.join(.5); assert not t.is_alive()
+v.time = time
+# settings: everything survives a restart, one bad value loses only itself
+p = d / "keep.json"; a = v.App(True, p); a.update({"device": "laptop", "target": "pc", "height": 1.8, "setup_done": True}); pc = a.cfg["pc_code"]
+class Linked: connected = True; peer_name = "Gaming PC"; close = lambda s: None
+a.cfg["code"] = "7KQ2-M9XD-4TRA"; a.link = Linked(); a.remember(); a.remember(); a.cfg["code"] = "AAAA-BBBB-CCCC"; a.link.peer_name = "Other"; a.remember()
+j = json.loads(p.read_text()); j["foot_height"] = "junk"; j["roles"] = {"A": "hip", "B": "hip"}; p.write_text(json.dumps(j))
+b = v.App(True, p); assert b.cfg["code"] == "AAAA-BBBB-CCCC" and b.cfg["pc_code"] == pc and b.cfg["height"] == 1.8 and b.cfg["foot_height"] == .1 and b.cfg["key"] == a.cfg["key"]
+assert [x["name"] for x in b.cfg["saved"]] == ["Other", "Gaming PC"], b.cfg["saved"]
+p.write_text("{half"); assert v.App(True, p).cfg["height"] == 1.7
 print("ALL OK")

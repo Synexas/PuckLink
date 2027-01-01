@@ -50,6 +50,10 @@ def tidy_code(text):
     return "-".join(c[i:i + 4] for i in (0, 4, 8))
 
 
+def clean_name(text):
+    return "".join(ch for ch in str(text) if ch.isprintable())[:40].strip()
+
+
 def seal(key, nonce, data):
     """Encrypt then authenticate. A (key, nonce) pair must never be reused."""
     stream = hashlib.shake_256(b"enc" + key + nonce).digest(len(data))
@@ -104,7 +108,9 @@ class Ntfy:
 class Link:
     """role 'laptop' sends frames, role 'pc' receives them through on_frame(bytes)."""
 
-    def __init__(self, role, code, on_frame=None, sock=None, board=None, ips=None, stun=STUN):
+    def __init__(self, role, code, on_frame=None, sock=None, board=None, ips=None, stun=STUN, name=None):
+        self.name = clean_name(name or socket.gethostname())
+        self.peer_name = ""
         self.role, self.on_frame, self.stun = role, on_frame, stun
         self.key = hashlib.scrypt(tidy_code(code).encode(), salt=b"vive-to-quest link v1",
                                   n=2 ** 14, r=8, p=1, dklen=32)
@@ -138,7 +144,7 @@ class Link:
 
     def describe(self):
         if self.connected:
-            return f"Connected to the {'PC' if self.role == 'laptop' else 'laptop'}"
+            return "Connected to " + (self.peer_name or ("the PC" if self.role == "laptop" else "the laptop"))
         return self.status + (f" ({self.problem})" if self.problem else "")
 
     def send_frame(self, messages):
@@ -171,7 +177,7 @@ class Link:
         return [a for i, a in enumerate(found) if a not in found[:i]]
 
     def _publish(self, **msg):
-        msg.update(role=self.role, id=self.me, at=self._addresses())
+        msg.update(name=self.name, role=self.role, id=self.me, at=self._addresses())
         box = seal(self.key, secrets.token_bytes(16), json.dumps(msg).encode())
         self.board.publish(base64.b64encode(box).decode())
 
@@ -203,6 +209,8 @@ class Link:
             return
         if m.get("role") == self.role:
             return
+        if self.role == "pc" or m.get("to") == self.me:
+            self.peer_name = clean_name(m.get("name", ""))
         if self.role == "pc":
             with self.lock:
                 if m["id"] != self.other:

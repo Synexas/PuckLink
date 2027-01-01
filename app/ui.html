@@ -72,6 +72,8 @@ dialog::backdrop{background:#0c0914cc}
 #count strong{font-size:130px;line-height:1;color:var(--accent)}#count p{font-size:21px;max-width:520px}
 .nudge{display:grid;grid-template-columns:minmax(0,1fr) 44px 66px 44px;gap:8px;align-items:center;margin-bottom:8px;text-align:center}.nudge>:first-child{text-align:left}
 .nudge .btn{padding:0}
+.saved{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:10px;align-items:center;background:var(--card2);border-radius:10px;padding:8px 8px 8px 14px;margin-bottom:8px;min-height:54px}.saved b{overflow-wrap:anywhere}.saved .btn{background:var(--line)}.saved .btn.link{background:none}.saved+label{margin-top:14px}
+.iks{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:2px 14px}.iks .check{margin-top:6px;line-height:1.3}
 @media(max-width:900px){#shell{grid-template:56px minmax(0,1fr) auto auto/minmax(0,1fr);grid-template-areas:"top" "main" "bar" "nav"}#view{display:none}nav{flex-direction:row;justify-content:space-around}nav button{flex:1}#top .pill{display:none}.step{grid-template-columns:28px minmax(0,1fr)}.step .btn{grid-column:2;justify-self:start}.slot{width:104px}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
@@ -87,8 +89,8 @@ dialog::backdrop{background:#0c0914cc}
   <aside id="view"><canvas id="canvas" role="img" aria-label="Preview of your body from the tracker positions"></canvas><p class="small dim" id="viewnote"></p></aside>
 </div>
 
-<div id="count" hidden role="alertdialog" aria-label="Calibrating"><strong id="num"></strong><p id="cmsg" aria-live="assertive"></p><p class="dim small">Hold the pose until the long high beep from the laptop.</p><button class="btn" id="stop">Cancel</button></div>
-<dialog id="dlg" aria-labelledby="dtitle"><h2 id="dtitle"></h2><p class="dim small" id="dnote"></p><div id="dlist"></div><div class="row"><button class="btn" id="dclear">Leave empty</button><button class="btn link" id="dclose">Close</button></div></dialog>
+<div id="count" hidden role="alertdialog" aria-label="Calibrating"><strong id="num"></strong><p id="cmsg" aria-live="assertive"></p><p class="dim small" id="chint">Hold the pose until the laptop beeps high: one long beep means done, two short ones mean take a step forward.</p><button class="btn" id="stop">Cancel</button></div>
+<dialog id="dlg" aria-labelledby="dtitle"><h2 id="dtitle"></h2><p class="dim small" id="dnote"></p><div id="dlist"></div><div class="row"><button class="btn" id="dclear">Leave empty</button><button class="btn" id="dik">Fill it in</button><button class="btn link" id="dclose">Close</button></div></dialog>
 
 <script>
 const $=id=>document.getElementById(id),key=new URLSearchParams(location.search).get("k")||"",page=Math.random().toString(36).slice(2);
@@ -120,8 +122,8 @@ const steamHTML=()=>`<div class="steps">
 const laptopLink=()=>`<div class="choices">
   <button class="choice" data-set='{"target":"pc"}'><b>My PC</b><span class="dim">VRChat runs on a PC that streams to the headset, or the PC passes trackers on to a Quest. Works across different Wi-Fis.</span></button>
   <button class="choice" data-set='{"target":"quest"}'><b>The Quest by itself</b><span class="dim">VRChat runs on the headset. The laptop and Quest must share a Wi-Fi.</span></button></div>
- <div class="card"><div data-when="pc">${field("code","Code shown in PuckLink on your PC",'placeholder="7KQ2-M9XD-4TRA" autocomplete="off" spellcheck="false"')}</div>
-  <div data-when="quest">${field("ip","Quest IP address (on the Quest: Settings, Wi-Fi, your network)",'placeholder="192.168.1.50" inputmode="decimal"')}</div>
+ <div class="card"><div data-when="pc"><div id="saved"></div>${field("code","Code shown in PuckLink on your PC",'placeholder="7KQ2-M9XD-4TRA" autocomplete="off" spellcheck="false"')}</div>
+  <div data-when="quest">${field("ip","Quest IP address (on the Quest: Settings, Wi-Fi, your network)",'placeholder="192.168.1.50" inputmode="decimal"')}<button class="btn" data-do="quest" style="margin-top:10px">Find my Quest</button></div>
   <p data-live="link" role="status" style="margin:12px 0"></p>${testHTML()}</div>`;
 const testHTML=()=>`<div class="row"><button class="btn" data-do="test">Send a test message</button><span class="dim small">In VRChat, turn on Action Menu, Options, OSC. A message pops up above your head, and people near you can see it.</span></div>`;
 const pcLink=()=>`<div class="card"><span class="dim">Type this code into PuckLink on the laptop. You only do it once.</span><div class="big" data-live="code"></div>
@@ -129,10 +131,19 @@ const pcLink=()=>`<div class="card"><span class="dim">Type this code into PuckLi
  <h2>Where is VRChat running?</h2><div class="choices" style="margin-top:0">
   <button class="choice" data-set='{"relay":"here"}'><b>On this PC</b><span class="dim">You play with Air Link, Steam Link or Virtual Desktop.</span></button>
   <button class="choice" data-set='{"relay":"quest"}'><b>On a Quest by itself</b><span class="dim">This PC only passes the trackers on. It must share a Wi-Fi with the Quest.</span></button></div>
- <div class="card"><div data-when="relay" style="margin-bottom:12px">${field("relay_ip","Quest IP address",'placeholder="192.168.1.50" inputmode="decimal"')}</div><p class="bad" data-live="hint"></p>${testHTML()}</div>`;
+ <div class="card"><div data-when="relay" style="margin-bottom:12px">${field("relay_ip","Quest IP address",'placeholder="192.168.1.50" inputmode="decimal"')}<button class="btn" data-do="quest" style="margin-top:10px">Find my Quest</button></div><p class="bad" data-live="hint"></p>${testHTML()}</div>`;
 const bodyHTML=()=>`<div class="body"><svg viewBox="0 0 470 430" fill="none" stroke="#463d66" stroke-width="26" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="235" cy="62" r="20" fill="#463d66"/><path d="M235 112V215M120 125H350M235 215 205 300 200 385M235 215 265 300 270 385"/></svg>
  ${Object.entries(SLOTS).map(([r,p])=>`<button class="slot" data-slot="${r}" style="left:${p[0]}%;top:${p[1]}%">${NAMES[r]}<span>Empty</span></button>`).join("")}</div>`;
 const sizeHTML=()=>`<div class="fields">${field("height","Your height (cm)",'type="number" min="80" max="250"')}${field("foot_height","Foot tracker above floor (cm)",'type="number" min="0" max="40"')}${field("foot_forward","Foot tracker ahead of ankle (cm)",'type="number" min="-20" max="30"')}${field("countdown","Countdown (seconds)",'type="number" min="3" max="60"')}</div>`;
+const poseHTML=()=>`<div class="choices" style="margin:0 0 14px">
+  <button class="choice" data-set='{"pose":"tpose"}'><b>T-pose</b><span class="dim">Feet apart, arms straight out, palms down.</span></button>
+  <button class="choice" data-set='{"pose":"pencil"}'><b>Pencil T-pose</b><span class="dim">Feet together, arms straight out, palms down. Without elbow trackers, two short beeps then ask for one step forward.</span></button></div>`;
+const driftHTML=()=>`<div class="card"><h2>${S.config.device==="pc"?"Headset position":"Drift correction"}</h2><label class="check" style="margin-top:0"><input type="checkbox" data-cfg="drift">${S.config.device==="pc"?"Share my headset and hand positions with the laptop":"Fix slow drift while I play"}</label>
+  <p data-live="drift" role="status" style="margin:10px 0"></p><div class="row"><button class="btn" data-do="find" data-when="finder">Search for VRChat again</button><span class="small dim">${S.config.device==="pc"?"Needed for drift correction and for filling in missing body parts.":"Uses your headset's position from VRChat."} VRChat asks you to allow it the first time.</span></div></div>`;
+const IK={hip:"Hips",chest:"Waist and chest",left_elbow:"Left elbow",right_elbow:"Right elbow",left_knee:"Left knee",right_knee:"Right knee"};
+const ikHTML=()=>`<div class="card"><h2>Fill in missing body parts</h2><p class="small dim">Worked out from your headset, hands and feet. Pick the ones you want. Each one switches itself off while that part has a real tracker. Elbows follow your wrist angle, knees follow your foot angle.</p>
+  <div class="iks">${Object.entries(IK).map(([k,t])=>`<label class="check"><input type="checkbox" data-cfg="ik_${k}" data-ik="${k}"><span>${t}<br><span class="small dim"></span></span></label>`).join("")}</div>
+  <p data-live="ik" role="status" style="margin:12px 0 4px"></p><p class="small dim" style="margin:0">After switching one on or off, calibrate again in VRChat too.</p></div>`;
 const SCALE={height:100,foot_height:100,foot_forward:100,countdown:1,port:1};
 
 /* ---------- first-time setup */
@@ -144,7 +155,7 @@ function setupSteps(){
    {t:"Where is VRChat running?",d:"",h:laptopLink,ok:()=>true},
    {t:"Put your trackers on",d:"Pick a body part, then shake the tracker that's on it. You need at least one left and right pair, such as both feet.",h:bodyHTML,ok:()=>true},
    {t:"About you",d:"PuckLink uses these to put each tracker in the right place.",h:()=>`<div class="card">${sizeHTML()}</div>`,ok:()=>true},
-   {t:"Calibrate",d:"Press the button, put your headset on and look straight ahead. Feet level, arms straight out to the sides.",h:()=>`<div class="card"><button class="btn main" data-do="calibrate" style="font-size:18px;min-height:58px;width:100%">Calibrate T-pose</button><p data-live="msg" role="status" style="margin:14px 0 0"></p></div><p class="dim">When it's done, press <b>Calibrate FBT</b> in VRChat's Quick Menu, T-pose again and pull both triggers. That attaches your avatar.</p>`,ok:()=>true}];
+   {t:"Calibrate",d:"Pick a pose, press the button, put your headset on and look straight ahead.",h:()=>`${poseHTML()}<div class="card"><button class="btn main" data-do="calibrate" style="font-size:18px;min-height:58px;width:100%">Calibrate</button><p data-live="msg" role="status" style="margin:14px 0 0"></p></div><p class="dim">When it's done, press <b>Calibrate FBT</b> in VRChat's Quick Menu, T-pose again and pull both triggers. That attaches your avatar.</p>`,ok:()=>true}];
 }
 function buildSetup(){
   const all=setupSteps();step=Math.min(step,all.length-1);const s=all[step];
@@ -161,14 +172,14 @@ const PAGES={
  laptop:{
   home:["Home","home",()=>`<h1>Trackers</h1><div id="tracks" class="tracks"></div>`],
   body:["Body","body",()=>`<h1>Tracker assignment</h1><p class="dim">Pick a body part, then shake the tracker that's on it.</p>${bodyHTML()}`],
-  tune:["Fit","tune",()=>`<h1>Fit</h1><div class="card"><h2>Your size</h2>${sizeHTML()}<label class="check"><input type="checkbox" data-cfg="snap">Snap trackers onto my body joints</label><label class="check"><input type="checkbox" data-cfg="align_head">Line up with my headset when calibrating</label><p class="small dim" style="margin:10px 0 0">Calibrate again after changing these. If your whole body slides around with your head, untick the second one and use VRChat's Auto-center OSC Trackers button.</p></div>
+  tune:["Fit","tune",()=>`<h1>Fit</h1><h2>Calibration pose</h2>${poseHTML()}${ikHTML()}${driftHTML()}<div class="card"><h2>Your size</h2>${sizeHTML()}<label class="check"><input type="checkbox" data-cfg="snap">Snap trackers onto my body joints</label><label class="check"><input type="checkbox" data-cfg="align_head">Line up with my headset when calibrating</label><p class="small dim" style="margin:10px 0 0">Calibrate again after changing these. If your whole body slides around with your head, untick the second one and use VRChat's Auto-center OSC Trackers button.</p></div>
    <div class="card"><h2>Fine tune</h2><p class="small dim">Moves every tracker at once, straight away. Calibrating resets it.</p>${NUDGE.map(n=>`<div class="nudge"><span>${n[1]}</span><button class="btn" data-nudge="${n[0]}" data-by="-${n[2]}" aria-label="${n[1]}: less">−</button><output data-live="n_${n[0]}"></output><button class="btn" data-nudge="${n[0]}" data-by="${n[2]}" aria-label="${n[1]}: more">+</button></div>`).join("")}<button class="btn" data-do="flip">Facing backwards? Turn 180°</button></div>`],
   link:["Connection","link",()=>`<h1>Where is VRChat running?</h1>${laptopLink()}`],
   gear:["Settings","gear",()=>`<h1>Settings</h1><div class="card"><h2>SteamVR</h2>${steamHTML()}<button class="btn" data-steam="undo" id="undo">Turn off no-headset mode</button><p class="small dim" style="margin:8px 0 0">Turn it off to use a PC headset on this computer again.</p></div>${common()}`]},
  pc:{
-  home:["Home","home",()=>`<h1>Receiving from the laptop</h1>${pcLink()}`],
+  home:["Home","home",()=>`<h1>Receiving from the laptop</h1>${pcLink()}${driftHTML()}`],
   gear:["Settings","gear",()=>`<h1>Settings</h1><div class="card"><h2>Pairing code</h2><p class="dim">Make a new one if someone else has seen it. You'll need to type it on the laptop again.</p><button class="btn" data-do="newcode">Make a new code</button></div>${common()}`]}};
-const common=()=>`<div class="card" id="phone"><h2>Use your phone or the Quest browser</h2><p class="dim">On the same Wi-Fi as this computer, open:</p><code data-live="url"></code></div><div class="card"><h2>PuckLink</h2><div class="row"><button class="btn" data-do="again">Run setup again</button><button class="btn" data-do="quit">Quit</button></div></div>`;
+const common=()=>`<div class="card"><h2>Use your phone or the Quest browser</h2><label class="check" style="margin-top:0"><input type="checkbox" data-cfg="phone">Let other devices on my Wi-Fi control PuckLink</label><div data-when="phone"><p class="dim" style="margin:10px 0 4px">On the same Wi-Fi as this computer, open this exact address:</p><code data-live="url"></code></div><p class="small dim" style="margin:10px 0 0">Keep it off on public Wi-Fi. The address works like a password, and the page isn't encrypted.</p></div><div class="card"><h2>PuckLink</h2><label class="check" style="margin:0 0 12px"><input type="checkbox" data-cfg="background"><span>Keep running when I close this window<br><span class="small dim">Uses the least memory. Open PuckLink again to get the window back, and press Quit here to stop it.</span></span></label><div class="row"><button class="btn" data-do="again">Run setup again</button><button class="btn" data-do="quit">Quit</button></div></div>`;
 function buildShell(){
   const pages=PAGES[S.config.device];if(!pages[tab])tab="home";
   const sig="m"+tab+S.config.device;if(sig===built)return;built=sig;
@@ -189,11 +200,13 @@ function linkText(){
 function live(){
   const c=S.config,put=(n,t,cls)=>document.querySelectorAll(`[data-live="${n}"]`).forEach(e=>{if(e.textContent!==t)e.textContent=t;if(cls!==undefined)e.className=cls});
   put("link",...linkText());put("code",c.pc_code);put("hint",S.hint);put("url",S.url);
-  put("err",err||S.error);put("msg",S.message,S.calibrated&&S.phase==="streaming"?"ok":"dim");
+  put("ik",S.ik[0],S.ik[1]?"ok":S.ik[0]==="Off"?"dim":"warn");put("drift",S.drift[0],S.drift[1]?"ok":c.drift?"warn":"dim");put("err",err||S.error);put("msg",S.message,S.calibrated&&S.phase==="streaming"?"ok":"dim");
   for(const[k]of NUDGE)put("n_"+k,k==="yaw"?Math.round(c.nudge[k])+"°":Math.round(c.nudge[k]*100)+" cm");
-  document.querySelectorAll("[data-when]").forEach(e=>{const w=e.dataset.when;e.hidden=w==="relay"?c.relay!=="quest":c.target!==w});
+  document.querySelectorAll("[data-when]").forEach(e=>{const w=e.dataset.when;e.hidden=w==="relay"?c.relay!=="quest":w==="phone"?!c.phone||!S.here:w==="finder"?!c.drift||c.device==="laptop"&&c.target==="pc":c.target!==w});
   document.querySelectorAll("[data-set]").forEach(e=>{const o=JSON.parse(e.dataset.set);e.setAttribute("aria-pressed",Object.entries(o).every(([k,v])=>c[k]===v))});
   document.querySelectorAll("[data-cfg]").forEach(e=>{if(document.activeElement===e&&e.type!=="checkbox")return;const k=e.dataset.cfg,v=c[k];if(e.type==="checkbox")e.checked=v;else{const t=String(SCALE[k]?Math.round(v*SCALE[k]*10)/10:v);if(e.value!==t)e.value=t}});
+  if(!S.here)document.querySelectorAll('[data-cfg=code],[data-cfg=phone],[data-cfg=background],[data-do=newcode]').forEach(e=>e.disabled=true);
+  document.querySelectorAll("[data-ik]").forEach(e=>{const k=e.dataset.ik,real=!!byRole(k);if(real)e.checked=false;e.disabled=real;e.nextElementSibling.lastChild.textContent=real?"Off: using your real tracker":S.estimated.includes(k)?"Filling in now":c["ik_"+k]?"On":"Off"});
   const v=S.steam,done={install:v.steamvr,open:v.opened,configure:v.configured,run:v.running&&v.configured},local=S.here;
   let blocked=false;document.querySelectorAll("[data-step]").forEach(e=>{const k=e.dataset.step,ok=!!done[k],b=e.querySelector("button");
     e.classList.toggle("done",ok);e.classList.toggle("wait",!ok&&blocked);e.querySelector("i").textContent=ok?"✓":{install:1,open:2,configure:3,run:4}[k];
@@ -203,11 +216,13 @@ function live(){
     if(k==="run")b.textContent=ok?"Running":"Start";
     if(!ok)blocked=true});
   if($("undo"))$("undo").disabled=!local||!v.can_undo;
-  document.querySelectorAll("[data-slot]").forEach(e=>{const t=byRole(e.dataset.slot),saved=Object.entries(c.roles).find(x=>x[1]===e.dataset.slot);e.classList.toggle("set",!!t);e.classList.toggle("move",!!moving(t));e.querySelector("span").textContent=t?t.serial:saved?"Not on":"Empty"});
+  document.querySelectorAll("[data-slot]").forEach(e=>{const t=byRole(e.dataset.slot),saved=Object.entries(c.roles).find(x=>x[1]===e.dataset.slot);e.classList.toggle("set",!!t);e.classList.toggle("move",!!moving(t));e.querySelector("span").textContent=t?t.serial:saved?"Not on":IK[e.dataset.slot]&&c["ik_"+e.dataset.slot]?"Filled in":"Empty"});
+  const V=$("saved");if(V){const sig=JSON.stringify([c.saved,c.code,S.linked]);if(V.dataset.sig!==sig){V.dataset.sig=sig;
+    V.innerHTML=c.saved.length?`<h2>Saved computers</h2>${c.saved.map((d,i)=>`<div class="saved"><b>${esc(d.name)}</b>${d.code===c.code?`<span class="${S.linked?"ok":"warn"}">${S.linked?"Connected":"Connecting"}</span>`:`<button class="btn" data-use="${i}">Connect</button>`}<button class="btn link" data-forget="${i}" aria-label="Forget ${esc(d.name)}">Forget</button></div>`).join("")}`:""}}
   const T=$("tracks");if(T){const sig=JSON.stringify(S.trackers.map(t=>[t.serial,c.roles[t.serial]]));
     if(T.dataset.sig!==sig){T.dataset.sig=sig;T.innerHTML=S.trackers.length?S.trackers.map(t=>`<button class="track" data-track="${esc(t.serial)}"><b>${NAMES[c.roles[t.serial]]||"Not assigned"}</b><span class="dim small">${esc(t.serial)}</span><span class="small"><i class="dot"></i><span></span></span></button>`).join(""):`<div class="card" style="grid-column:1/-1;margin:0"><b>No trackers yet</b><p class="dim" style="margin:4px 0 12px">${v.running?"SteamVR is running. Turn your trackers on.":"Start SteamVR, then turn your trackers on."}</p>${local&&v.steamvr&&!v.running?'<button class="btn" data-steam="start">Start SteamVR</button>':""}</div>`;if(!S.trackers.length)T.dataset.sig+=v.running;}
     if(!S.trackers.length&&T.dataset.sig!==sig+v.running)T.dataset.sig="";
-    for(const t of S.trackers){const e=T.querySelector(`[data-track="${CSS.escape(t.serial)}"]`);if(e){e.classList.toggle("move",moving(t));e.querySelector(".dot").classList.toggle("on",t.ok);e.querySelector(".dot").nextSibling.textContent=t.ok?"Tracking":"Can't see a base station"}}}
+    for(const t of S.trackers){const e=T.querySelector(`[data-track="${CSS.escape(t.serial)}"]`);if(e){e.classList.toggle("move",moving(t));e.querySelector(".dot").classList.toggle("on",t.ok);e.querySelector(".dot").nextSibling.textContent=(t.ok?"Tracking":"Can't see a base station")+(t.battery==null?"":` · ${t.battery}% battery`);e.lastChild.classList.toggle("bad",t.battery!=null&&t.battery<=15)}}}
   if($("dlg").open)picks();
 }
 function picks(){
@@ -215,8 +230,8 @@ function picks(){
   if(box.dataset.sig!==sig){box.dataset.sig=sig;box.innerHTML=S.trackers.map(t=>`<button class="btn pick" data-pick="${esc(t.serial)}"><span>${esc(t.serial)}</span><span class="dim">${NAMES[S.config.roles[t.serial]]||"Free"}</span></button>`).join("")||`<p class="warn">No trackers are on yet. Start SteamVR and turn them on.</p>`}
   for(const e of box.querySelectorAll("[data-pick]"))e.classList.toggle("move",!!moving(S.trackers.find(t=>t.serial===e.dataset.pick)));
 }
-function openSlot(r){slot=r;$("dtitle").textContent=NAMES[r];$("dnote").textContent=r==="head"?"Optional: a spare tracker strapped to the headset keeps everything lined up all the time.":"Shake the tracker. It lights up here, then click it.";$("dlist").dataset.sig="";picks();$("dlg").showModal()}
-function assign(serial,role){const roles={...S.config.roles};for(const s in roles)if(roles[s]===role)roles[s]="off";if(serial)roles[serial]=role;$("dlg").close();set({roles})}
+function openSlot(r){slot=r;$("dik").hidden=!IK[r];$("dtitle").textContent=NAMES[r];$("dnote").textContent=r==="head"?"Optional: a spare tracker strapped to the headset keeps everything lined up all the time.":"Shake the tracker. It lights up here, then click it.";$("dlist").dataset.sig="";picks();$("dlg").showModal()}
+function assign(serial,role,ik){const roles={...S.config.roles};for(const s in roles)if(roles[s]===role)roles[s]="off";if(serial)roles[serial]=role;$("dlg").close();set({roles,...(IK[role]&&!serial?{["ik_"+role]:!!ik}:{})})}
 
 function draw(){
   if(!S||gone)return;
@@ -227,16 +242,16 @@ function draw(){
   if(ready){
     const lap=S.config.device==="laptop";
     $("bar").hidden=!lap;$("view").hidden=!lap;$("shell").style.gridTemplateColumns=lap||innerWidth<=900?"":"94px minmax(0,1fr) 0";
-    $("tpose").textContent=S.calibrated?"Recalibrate T-pose":"Calibrate T-pose";
+    $("tpose").textContent=(S.calibrated?"Recalibrate ":"Calibrate ")+(S.config.pose==="pencil"?"pencil T-pose":"T-pose");
     $("msg").textContent=S.message+(S.calibrated&&S.sent?" "+S.sent.toLocaleString()+" messages sent.":"");
     $("p1").textContent=lap?(S.status.startsWith("SteamVR connected")?`SteamVR: ${S.trackers.length} tracker${S.trackers.length===1?"":"s"}`:S.status.split(". ")[0].replace(/\.$/,"")):"Receiver";
     const q=linkText();$("p2").textContent=lap?(S.config.target==="pc"?(S.linked?"PC connected":"PC not connected"):S.config.ip?"Quest "+S.config.ip:"No Quest address"):S.linked?"Laptop connected":"Laptop not connected";
     $("p2").className="pill "+(q[1]==="ok"?"ok":"warn");
     $("alerts").textContent=S.status.startsWith("Error")?S.status:note&&Date.now()-noteAt<4000?note:"";$("alerts").className=S.status.startsWith("Error")?"bad":"dim";
-    $("viewnote").textContent=S.calibrated?"Drag to look around.":"Calibrate to see yourself move here.";
+    $("viewnote").textContent=S.calibrated?S.estimated.length?"Yellow: trackers. White: filled in. Drag to look around.":"Drag to look around.":"Calibrate to see yourself move here.";
   }
-  const busy=S.phase==="countdown"||S.phase==="holding";$("count").hidden=!busy;
-  if(busy){$("num").textContent=S.phase==="countdown"?S.left:"";$("cmsg").textContent=S.phase==="countdown"?"Stand in a T-pose and look straight ahead":S.message}
+  const busy=["countdown","holding","step"].includes(S.phase);$("count").hidden=!busy;
+  if(busy){$("chint").hidden=S.phase==="step";$("num").textContent=S.phase==="countdown"?S.left:"";$("cmsg").textContent=S.phase==="countdown"?`Stand in a T-pose${S.config.pose==="pencil"?" with your feet together":""}, palms down, and look straight ahead`:S.message;$("stop").textContent=S.phase==="step"?"Skip the step":"Cancel"}
   live();
 }
 
@@ -252,6 +267,10 @@ document.addEventListener("click",async e=>{
   else if(d.nudge)set({nudge:{[d.nudge]:S.config.nudge[d.nudge]+ +d.by}});
   else if(d.do==="flip"){const y=S.config.nudge.yaw;set({nudge:{yaw:y>0?y-180:y+180}})}
   else if(d.do==="test"){if(await act("/api/test")&&!S.error){b.textContent="Sent. Look in VRChat";setTimeout(()=>b.textContent="Send a test message",3000)}}
+  else if(d.do==="quest"){b.disabled=true;b.textContent="Searching";const ok=await act("/api/find-quest",{});b.textContent=ok?"Found":"Not found";setTimeout(()=>{b.textContent="Find my Quest";b.disabled=false},3000)}
+  else if(d.use!==undefined)set({code:S.config.saved[d.use].code});
+  else if(d.forget!==undefined){const gone=S.config.saved[d.forget];set({saved:S.config.saved.filter(x=>x!==gone),...(S.config.code===gone.code?{code:""}:{})})}
+  else if(d.do==="find"){await act("/api/find-headset");b.textContent="Searching";setTimeout(()=>b.textContent="Search for VRChat again",3000)}
   else if(d.do==="calibrate")act("/api/calibrate");
   else if(d.do==="newcode"){if(await act("/api/new-code")){tab="home";draw()}}
   else if(d.do==="again"){step=0;set({setup_done:false})}
@@ -260,8 +279,9 @@ document.addEventListener("click",async e=>{
 document.addEventListener("change",e=>{const k=e.target.dataset.cfg;if(!k)return;if(e.target.type==="checkbox")set({[k]:e.target.checked});else if(SCALE[k]){if(e.target.value!=="")set({[k]:e.target.value/SCALE[k]})}else set({[k]:e.target.value})});
 document.addEventListener("keydown",e=>{if(e.key==="Enter"&&e.target.dataset.cfg)e.target.blur()});
 $("tpose").onclick=()=>act("/api/calibrate");$("stop").onclick=()=>act("/api/cancel");
-$("dclose").onclick=()=>$("dlg").close();$("dclear").onclick=()=>assign(null,slot);
-addEventListener("pagehide",()=>{gone=true;fetch("/api/bye",{method:"POST",keepalive:true,headers:{"X-Key":key,"X-Page":page},body:"{}"}).catch(()=>{})});
+$("dclose").onclick=()=>$("dlg").close();$("dclear").onclick=()=>assign(null,slot);$("dik").onclick=()=>assign(null,slot,true);
+addEventListener("pagehide",()=>{gone=true;navigator.sendBeacon("/api/bye",JSON.stringify({key,page}))});
+document.addEventListener("visibilitychange",()=>{if(!document.hidden&&S)api("/api/state").then(s=>{S=s;draw()}).catch(()=>{})});
 addEventListener("pageshow",e=>{if(e.persisted)location.reload()});
 
 /* ---------- 3D body preview: joints come from trackers where there are some, and are guessed in between */
@@ -281,7 +301,7 @@ function skeleton(){
   }return J;
 }
 function view(){
-  requestAnimationFrame(view);if(!S||$("shell").hidden||$("view").hidden||!cv.clientWidth)return;
+  setTimeout(()=>requestAnimationFrame(view),33);if(!S||$("shell").hidden||$("view").hidden||!cv.clientWidth)return;
   const r=devicePixelRatio||1,W=cv.clientWidth,H=cv.clientHeight;if(cv.width!==Math.round(W*r)||cv.height!==Math.round(H*r)){cv.width=Math.round(W*r);cv.height=Math.round(H*r)}
   const g=cv.getContext("2d");g.setTransform(r,0,0,r,0,0);g.clearRect(0,0,W,H);
   const J=skeleton(),h=S.config.height,k=Math.min((H-70)/(h*1.12),W/(h*1.15)),c=Math.cos(turn),s=Math.sin(turn),cx=J.hip[0],cz=J.hip[2];
@@ -291,13 +311,14 @@ function view(){
   g.strokeStyle=S.calibrated?"#a98bf0":"#5a4f80";g.lineWidth=9;g.lineCap=g.lineJoin="round";
   for(const l of["hip chest neck head","left_sh neck right_sh","left_sh left_elbow left_hand","right_sh right_elbow right_hand","hip left_hip left_knee left_foot left_toe","hip right_hip right_knee right_foot right_toe"]){g.beginPath();l.split(" ").forEach((n,i)=>g[i?"lineTo":"moveTo"](...P(J[n])));g.stroke()}
   const hd=P(add(J.head,[0,.04*h,0]));g.fillStyle=g.strokeStyle;g.beginPath();g.arc(...hd,.06*h*k,0,7);g.fill();
-  g.fillStyle="#f3c05f";for(const n in S.output){g.beginPath();g.arc(...P(S.output[n]),6,0,7);g.fill()}
+  for(const n in S.output){g.fillStyle=S.estimated.includes(n)?"#f2effa":"#f3c05f";g.beginPath();g.arc(...P(S.output[n]),6,0,7);g.fill()}
 }
 view();
 (async function loop(){
   if(gone)return;
   try{S=await api("/api/state");draw()}catch(e){if(!gone&&!(e instanceof TypeError))err=e.message;else if(!gone&&S){$("alerts").textContent="PuckLink has stopped. Open it again.";$("alerts").className="bad"}if(!S){$("setup").hidden=false;$("foot").hidden=true;$("stage").innerHTML=`<h1>Can't connect</h1><p class="dim"></p>`;$("stage").lastChild.textContent=e instanceof TypeError?"PuckLink isn't running on the computer.":e.message}else $("foot").hidden=false}
-  setTimeout(loop,100);
+  // quick while you watch it move, slow when nothing changes, nearly asleep when hidden
+  setTimeout(loop,document.hidden?2000:S&&!S.calibrated&&S.phase==="idle"&&!S.trackers.length?500:100);
 })();
 </script>
 </body></html>

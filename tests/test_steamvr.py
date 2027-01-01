@@ -23,7 +23,7 @@ def ev(e,size):
     if quit_[0]:
         quit_[0]=0;ctypes.cast(e,ctypes.POINTER(openvr.VREvent_t))[0].eventType=openvr.VREvent_Quit;return True
     return False
-t.getDeviceToAbsoluteTrackingPose=pose;t.getStringTrackedDeviceProperty=prop;t.pollNextEvent=ev
+t.getFloatTrackedDeviceProperty=lambda i,p,e:.5;t.getDeviceToAbsoluteTrackingPose=pose;t.getStringTrackedDeviceProperty=prop;t.pollNextEvent=ev
 t.getTrackedDeviceClass=lambda i:3 if i in(1,2,3) else (1 if i==0 else 0)
 t.acknowledgeQuit_Exiting=lambda:acked.append(1)
 S.function_table=t
@@ -32,4 +32,4 @@ s=v.SteamVR();s.vr=S
 for _ in range(3):st,o,h=s.poll()
 print(st,o,h);assert np.allclose(list(o['LHR-2'][0]),[2,0,2]) and o['LHR-3'] is None and h['LHR-1']=='hip'
 quit_[0]=1;openvr.shutdown=lambda:None;print(s.poll(),acked);assert acked and s.vr is None
-print('VR OK')
+assert s.battery['LHR-1']==50;print('VR OK')

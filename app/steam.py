@@ -42,10 +42,35 @@ def settings_file():
 
 
 def running():
-    try:
-        return WIN and "vrserver.exe" in _run("tasklist", "/FI", "IMAGENAME eq vrserver.exe").lower()
-    except OSError:
+    """Is vrserver.exe running? Asks Windows directly: starting `tasklist` every few seconds is slow."""
+    if not WIN:
         return False
+    import ctypes
+    from ctypes import wintypes
+
+    class Entry(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("usage", wintypes.DWORD), ("pid", wintypes.DWORD),
+                    ("heap", ctypes.c_size_t), ("module", wintypes.DWORD), ("threads", wintypes.DWORD),
+                    ("parent", wintypes.DWORD), ("priority", wintypes.LONG), ("flags", wintypes.DWORD),
+                    ("name", wintypes.WCHAR * 260)]
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    for f in (k.Process32FirstW, k.Process32NextW):
+        f.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry)]
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    snap = k.CreateToolhelp32Snapshot(2, 0)
+    if snap in (None, wintypes.HANDLE(-1).value):
+        return False
+    try:
+        e = Entry(size=ctypes.sizeof(Entry))
+        more = k.Process32FirstW(snap, ctypes.byref(e))
+        while more:
+            if e.name.lower() == "vrserver.exe":
+                return True
+            more = k.Process32NextW(snap, ctypes.byref(e))
+        return False
+    finally:
+        k.CloseHandle(snap)
 
 
 def read(path):
