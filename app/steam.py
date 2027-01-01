@@ -1,0 +1,129 @@
+"""Finding, starting and configuring SteamVR on Windows, so the person never edits a file."""
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+WIN = sys.platform == "win32"
+SETTINGS = {
+    "steamvr": {"requireHmd": False, "forcedDriver": "null", "activateMultipleDrivers": True,
+                "enableHomeApp": False},
+    # A tiny fake display, so a laptop without a gaming GPU has almost nothing to draw.
+    "driver_null": {"enable": True, "windowWidth": 640, "windowHeight": 360,
+                    "renderWidth": 640, "renderHeight": 360, "displayFrequency": 60.0},
+}
+# The name used by the first version of this app, kept so its backup still works.
+BACKUP = "steamvr.before-vive-to-quest.json"
+
+
+def _registry(path, name):
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as k:
+            return winreg.QueryValueEx(k, name)[0]
+    except (ImportError, OSError):
+        return None
+
+
+def _run(*args):
+    return subprocess.run(args, capture_output=True, text=True, errors="replace",
+                          creationflags=0x08000000 if WIN else 0).stdout  # no console flash
+
+
+def settings_file():
+    """SteamVR's own settings file, or None before SteamVR has been opened once."""
+    base = Path(os.environ.get("LOCALAPPDATA", "")) if WIN else Path.home() / ".config"
+    try:
+        reg = json.loads((base / "openvr" / "openvrpaths.vrpath").read_text("utf-8-sig"))
+        return Path(reg["config"][0]) / "steamvr.vrsettings"
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        return None
+
+
+def running():
+    try:
+        return WIN and "vrserver.exe" in _run("tasklist", "/FI", "IMAGENAME eq vrserver.exe").lower()
+    except OSError:
+        return False
+
+
+def read(path):
+    return json.loads(path.read_text("utf-8-sig")) if path and path.exists() else {}
+
+
+def configured(path):
+    try:
+        data = read(path)
+        return all(data.get("steamvr", {}).get(k) == v
+                   for k, v in SETTINGS["steamvr"].items() if k != "enableHomeApp") \
+            and data.get("driver_null", {}).get("enable") is True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def status():
+    path = settings_file()
+    return {
+        "steam": bool(_registry(r"Software\Valve\Steam", "SteamPath")),
+        "steamvr": bool(path) or _registry(r"Software\Valve\Steam\Apps\250820", "Installed") == 1,
+        "opened": bool(path), "running": running(), "configured": configured(path),
+        "can_undo": bool(path and path.with_name(BACKUP).exists()),
+    }
+
+
+def configure(undo=False, path=None):
+    """Turn no-headset mode on or off. Raises ValueError with a message for the person."""
+    if running():
+        raise ValueError("Close SteamVR first. It overwrites its settings when it exits.")
+    path = path or settings_file()
+    if not path:
+        raise ValueError("Open SteamVR once and close it again, so it creates its settings.")
+    backup = path.with_name(BACKUP)
+    try:
+        data = read(path)
+        if undo:
+            if not backup.exists():
+                raise ValueError("There is nothing to undo.")
+            old = read(backup)
+            for section, keys in SETTINGS.items():
+                for k in keys:
+                    if k in old.get(section, {}):
+                        data.setdefault(section, {})[k] = old[section][k]
+                    else:
+                        data.get(section, {}).pop(k, None)
+                if not data.get(section) and section not in old:
+                    data.pop(section, None)
+        else:
+            if not backup.exists():
+                backup.write_text(json.dumps(data, indent=3), "utf-8")
+            for section, keys in SETTINGS.items():
+                data.setdefault(section, {}).update(keys)
+        temp = path.with_name(path.name + ".tmp")
+        temp.write_text(json.dumps(data, indent=3), "utf-8")
+        os.replace(temp, path)
+        if undo:
+            backup.unlink()
+    except json.JSONDecodeError:
+        raise ValueError("SteamVR's settings file is damaged. Open and close SteamVR, then try again.")
+    except OSError as e:
+        raise ValueError(f"Windows wouldn't let PuckLink change SteamVR's settings: {e}")
+
+
+def act(name):
+    links = {"get_steam": "https://store.steampowered.com/about/",
+             "install": "steam://install/250820", "start": "steam://rungameid/250820"}
+    if name in links:
+        if not WIN:
+            raise ValueError("This button only works on Windows.")
+        try:
+            os.startfile(links[name])
+        except OSError:
+            raise ValueError("Windows couldn't open Steam. Is it installed?")
+    elif name == "close":
+        # Without /F this asks SteamVR to close, the same as clicking its X.
+        _run("taskkill", "/IM", "vrmonitor.exe")
+    elif name in ("configure", "undo"):
+        configure(undo=name == "undo")
+    else:
+        raise ValueError("Unknown action")
