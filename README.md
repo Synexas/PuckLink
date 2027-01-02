@@ -14,8 +14,7 @@ It also works over long distances: the trackers can be on one Wi-Fi and the PC r
 - One `PuckLink.exe`, with nothing else to install except SteamVR on the laptop
 - Guided setup, including running SteamVR without a headset
 - T-pose calibration that lines the trackers up with your body in VRChat, with your feet apart or together
-  (pencil T-pose). With feet together, VRChat is shown a normal T-pose for 3 seconds so you can calibrate there without
-  moving your feet
+  (pencil T-pose)
 - Fills in hips, waist/chest, elbows and knees when you have no tracker there
 - Drift correction while you play, using your headset's position from VRChat
 - Direct, encrypted laptop-to-PC connection using a pairing code, even across different Wi-Fis
@@ -65,12 +64,13 @@ measures that instead of guessing:
 - **Without it**, turn all the way round on the spot once or twice. The hip tracker swings round a circle, and the centre
   is you.
 
-PuckLink also keeps telling VRChat where your head is the whole time you play. VRChat forgets it after a few seconds
-otherwise, and then your trackers face the wrong way and slide when you turn.
+If turning still shifts you, press **Do it all with beeps** under **Fix turning** on the Home screen, right after
+calibrating. Stay on one spot with your feet side by side. At each beep, turn 90 degrees the same way and hold still.
+After the fourth, face forward again and look straight ahead until the long beep, so VRChat gets lined up with what was
+measured. Then do the full-body calibration in VRChat again. With phone control on, you can start it from your phone.
 
-If turning still shifts you, use **Fix turning** on the Home screen right after calibrating. Stand on one spot and press
-a button while facing forward, then at 90, 180 and 270 degrees. **Do all four with beeps** does it without touching the
-laptop. Then do the full-body calibration in VRChat again. With phone control on, you can press them from your phone.
+If VRChat runs on a PC through SteamVR, PuckLink there reads your headset's position from SteamVR by itself, with no prompt.
+That is the most exact way, so keep PuckLink open on the PC.
 
 **Fit** shows whether it knows. If you calibrate first, it asks you to walk or turn afterwards and then corrects itself:
 wait for the two short high beeps before the full-body calibration in VRChat.

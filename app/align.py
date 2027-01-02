@@ -208,6 +208,33 @@ class Turns:
             raise ValueError("You moved too far between turns. Stay on one spot and press all four again.")
         self.marks = marks
 
+    def forward(self, poses):
+        """The way the body faces in `poses`, as a direction in tracker space, or None without both feet.
+        One look at two feet held together is easily 10 degrees out. They were put down afresh on every
+        turn, so four looks are a good deal better than one."""
+        keys = self._keys()
+        if any(k not in poses for k in keys) or any(not {"left_foot", "right_foot"} <= set(p) for p, _ in self.marks):
+            return None
+        total = 0
+        for p, _ in self.marks:
+            d = p["right_foot"][0] - p["left_foot"][0]
+            ahead = complex(-d[2], d[0])                     # square to the line between the feet
+            total += ahead * self._read(p)[1].conjugate()    # turned back to how they stood at first
+        if abs(total) < 0.12:
+            return None
+        total *= self._read(poses)[1]
+        return Vec(total.real / abs(total), 0, total.imag / abs(total))
+
+    def headset_turn(self):
+        """A first answer for how headset space is turned against tracker space, before any walking."""
+        total = 0
+        for p, head in self.marks:
+            ahead, yaw = self.forward(p), heading(head[1]) if head else None
+            if ahead is None or yaw is None:
+                return None
+            total += cmath.exp(1j * math.radians(yaw - math.degrees(math.atan2(ahead[0], ahead[2]))))
+        return math.degrees(cmath.phase(total))
+
     def _keys(self):
         return (self.part,) if self.part else ("left_foot", "right_foot")
 

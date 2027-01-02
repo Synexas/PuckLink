@@ -34,7 +34,7 @@ def go(before, head=True, eyes=False, snap=True, belt=.12, foot=.10, after=None,
     if before: run(25 if before == "walk" else 8, before)
     S.update(y=0, p=Vec(0, 0, 0)); run(1); app.start_calibration(); run(6)
     if after: run(25 if after == "walk" else 8, after); S.update(y=0, p=Vec(0, 0, 0)); run(1)
-    if buttons: buttons(run, S, app); S.update(y=0, p=Vec(0, 0, 0)); run(1)
+    if buttons: buttons(run, S, app); S.update(y=0, p=Vec(0, 0, 0)); run(9)
     where = lambda n: (space[0](got[n]["position"]), space[1] @ unity_matrix(*got[n]["rotation"]))
     bind = {}
     for n, v in bones.items(): p, r = where(n); bind[n] = r.T @ (real(v) - p)

@@ -29,13 +29,14 @@ import steam
 from link import Link, clean_name, new_code, own_ips, split_frame, tidy_code
 from align import Align, Pivot, Turns
 from drift import Drift, heading, unity_matrix
-from headset import PARTS, Headset, find_vrchat, read_poses
+from pcvr import PCVR
+from headset import PARTS, Headset, find_vrchat, osc_messages, read_poses
 from ik import Body
 from vec import Mat, Vec, mean, mean_rotation, rot_y
 
 HERE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("PUCKLINK_DATA") or Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "PuckLink")
-VERSION = "0.3.5"
+VERSION = "0.3.6"
 WEB_PORT = 8777
 PHONE_PORT = 8778  # only open while phone control is switched on
 RATE = 72  # sends per second
@@ -52,6 +53,7 @@ PAIRS = [("left_foot", "right_foot"), ("left_knee", "right_knee"), ("left_elbow"
 # parts that can be estimated without a tracker. Knees are off until asked for.
 GUESSABLE = ("hip", "chest", "left_elbow", "right_elbow", "left_knee", "right_knee")
 HEAD_BONE = ROLES["head"][1]
+FROM_STEAM = "/pucklink/steamvr"  # laptop-PC link only: these poses are in SteamVR's space
 DEFAULTS = {
     "device": "", "setup_done": False, "pc_code": "", "relay": "here", "relay_ip": "",
     "target": "quest", "code": "", "ip": "", "port": 9000, "height": 1.70, "foot_height": 0.10, "foot_forward": 0.08,
@@ -84,10 +86,6 @@ def unity_euler(r):
 
 class NotReady(Exception):
     """The pose isn't a usable T-pose yet; the text tells the person why."""
-
-
-SPREAD = 0.06        # how far out each foot is in a normal T-pose, times height
-SPREAD_FOR = 3.0     # seconds after the long beep that feet held together are shown apart
 
 
 class Calibration:
@@ -154,52 +152,13 @@ class Calibration:
             snap = cfg["snap"] or role == "head"
             self.offset[role] = r.T @ (target - p) if snap else Vec(0, 0, 0)
 
-        # In a pencil T-pose: how far to the side each leg tracker is from where a normal T-pose has it.
-        self.spread = {}
-        for side, s in (("left", -1), ("right", 1)) if pencil else ():
-            for role in (f"{side}_foot", f"{side}_knee"):
-                if role in poses:
-                    x = self._placed(role, *poses[role])[0][0]
-                    self.spread[role] = s * max(0.0, SPREAD * h - s * x)
-
-        # Where the head is, as seen from each tracker that can stand in for it.
-        self.to_head = {}
-        for role in ("hip", "chest"):
-            if role in poses:
-                p, r = self._placed(role, *poses[role])
-                self.to_head[role] = r.T @ (self.head - p)
-        self.feet_to_head = None
-        if "left_foot" in poses and "right_foot" in poses:
-            middle = mean(self._placed(k, *poses[k])[0] for k in ("left_foot", "right_foot"))
-            self.feet_to_head = self.head - middle
-
-    def head_from(self, poses):
-        """-> (neck position, yaw) worked out from the body, or None if the trackers for it aren't visible."""
-        for role in ("hip", "chest"):
-            if role in self.to_head:
-                if role not in poses:
-                    return None
-                p, r = self._placed(role, *poses[role])
-                yaw = heading(r)
-                return None if yaw is None else (p + r @ self.to_head[role], yaw)
-        if not self.feet_to_head or "left_foot" not in poses or "right_foot" not in poses:
-            return None
-        placed = [self._placed(k, *poses[k]) for k in ("left_foot", "right_foot")]
-        a, b = (heading(r) for _, r in placed)
-        if a is None or b is None:
-            return None
-        yaw = a + ((b - a + 180) % 360 - 180) / 2
-        return mean(p for p, _ in placed) + rot_y(yaw) @ self.feet_to_head, yaw
-
-    def _placed(self, role, pos, rot):
-        p, r = self._space(pos, rot)
-        return p + r @ self.offset[role], r @ self.rest[role].T
-
     def _space(self, pos, rot):
         return self.turn @ (pos - self.origin), self.turn @ rot
 
     def apply(self, role, pos, rot, nudge):
-        p, r = self._placed(role, pos, rot)
+        p, r = self._space(pos, rot)
+        p = p + r @ self.offset[role]
+        r = r @ self.rest[role].T
         if role == "head":  # the reference itself: nudges move the body relative to it
             return p, r
         n = rot_y(nudge["yaw"])
@@ -419,6 +378,7 @@ class App:
         self.go_at = 0
         self.last_tick = 0
         self.head_sends = []
+        self.relax_at = self.lined_up = 0
         self.trackers, self.moving, self.output, self.turned = {}, {}, {}, {}
         self.status, self.send_error, self.sent = "Starting", "", 0
         self.window = deque()
@@ -428,7 +388,8 @@ class App:
         self.head, self.head_at = None, 0      # newest headset pose from VRChat
         self.hands = {}                        # side -> (position, rotation, when)
         self.passed = {}
-        self.headset = None
+        self.headset = self.pcvr = None
+        self.steam_head = False                # does the headset position come from SteamVR on the PC?
         self.drift = None                      # also holds how headset space lines up with body space
         self.body = None
         self.estimated = []
@@ -442,9 +403,10 @@ class App:
         self.mark_at = self.mark_tick = 0
         self.mark_seen = []
         self.turn_note = ("", False)
+        self.relined = False                   # VRChat was lined up again after the turns
         self.pose = None                       # (captured pose, headset) of the last calibration
         self.still = None                      # captured pose and headset, until the direction is known
-        self.calibrated_at = self.streamed_at = self.spread_until = 0
+        self.calibrated_at = self.streamed_at = 0
         self.steam = {}
         self.link = self.linked_to = None
         self.connect()
@@ -479,6 +441,12 @@ class App:
         elif self.headset and not listen:
             self.headset.close()
             self.headset = None
+        steam = c["device"] == "pc" and c["drift"] and c["relay"] == "here"
+        if steam and not self.pcvr:
+            self.pcvr = PCVR(to_unity, unity_euler, self.on_poses, log)
+        elif self.pcvr and not steam:
+            self.pcvr.close()
+            self.pcvr = None
 
     def trusted(self, ip):
         """Headset data is only believed from the computer or Quest that runs VRChat."""
@@ -491,17 +459,28 @@ class App:
         """Body parts to estimate when they have no tracker."""
         return {k for k in GUESSABLE if self.cfg[f"ik_{k}"]}
 
-    def on_poses(self, poses):
-        """Headset and hands, from VRChat directly or through the PC."""
+    def on_poses(self, poses, steam=False):
+        """Headset and hands, from VRChat directly or through the PC. `steam`: read from SteamVR on the PC,
+        whose space isn't the one VRChat uses, so the two are never mixed."""
         now = time.monotonic()
         if self.cfg["device"] == "pc":
+            if not steam and self.pcvr and self.pcvr.fresh():
+                return
             fresh = {k: v for k, v in poses.items() if now - self.passed.get(k, 0) > 1 / 90}
             self.passed.update(dict.fromkeys(fresh, now))
             if "head" in fresh:
                 self.head_at = now
             if self.link and fresh:
-                self.link.send_frame([osc(PARTS[k], v) for k, v in fresh.items()])
+                self.link.send_frame([osc(PARTS[k], v) for k, v in fresh.items()] + ([osc(FROM_STEAM, [1.0])] if steam else []))
             return
+        if "head" in poses and steam != self.steam_head:
+            if not steam and now - self.head_at < 2:
+                return  # a stray one from VRChat while SteamVR is in charge
+            with self.lock:  # another space, so what was learned in the old one doesn't fit
+                self.steam_head = steam
+                self.align.clear()
+                if self.drift:
+                    self.drift = self.body = None
         for k, v in poses.items():
             pose = Vec(*v[:3]), unity_matrix(*v[3:])
             if k == "head":
@@ -513,11 +492,13 @@ class App:
         """PC side: pass tracker messages on to VRChat here, or to a Quest on this Wi-Fi.
         Laptop side: the headset's position, coming back from the PC."""
         if self.cfg["device"] != "pc":
-            i = 0
+            i, found, steam = 0, {}, False
             while i + 2 <= len(body):
                 n = struct.unpack(">H", body[i:i + 2])[0]
-                self.on_poses(read_poses(body[i + 2:i + 2 + n]))
+                found.update(read_poses(body[i + 2:i + 2 + n]))
+                steam = steam or any(a == FROM_STEAM for a, _ in osc_messages(body[i + 2:i + 2 + n]))
                 i += 2 + n
+            self.on_poses(found, steam)
             return
         host = "127.0.0.1" if self.cfg["relay"] == "here" else self.cfg["relay_ip"]
         for m in split_frame(body, TEST_MESSAGE):
@@ -606,7 +587,11 @@ class App:
         if not c["drift"]:
             return "Off", False
         if c["device"] == "pc":
-            return (self.headset.describe() if self.headset else "Starting"), time.monotonic() - self.head_at < 2
+            if self.pcvr and self.pcvr.fresh():
+                return "Receiving your headset's position from SteamVR", True
+            say = self.headset.describe() if self.headset else "Starting"
+            return say + (" Or play through SteamVR, which needs no prompt." if self.pcvr and time.monotonic() - self.head_at > 2 else ""), \
+                time.monotonic() - self.head_at < 2
         if self.cal and "head" in self.cal.rest:
             return "Your headset tracker already keeps everything lined up.", True
         used = set(c["roles"].values())
@@ -618,7 +603,7 @@ class App:
         """What the headset features still need, or None when they can run."""
         if time.monotonic() - self.head_at > 2:
             if self.cfg["target"] == "pc":
-                return "Waiting for your PC to get the headset's position. Check PuckLink there.", False
+                return "Waiting for your PC to get the headset's position. Start SteamVR there, and open PuckLink 0.3.6 or newer on the PC too.", False
             return (self.headset.describe() if self.headset else "Enter your Quest's address first."), False
         if not self.cal:
             return "Receiving your headset's position. Calibrate to start.", True
@@ -674,6 +659,8 @@ class App:
         if now - self.mark_at < 0.5:
             return
         seen, n = self.mark_seen, self.marking.pop(0)
+        if n == 4:
+            return self.finish_turns(now, poses)
         keys = [k for k in seen[-1][0] if all(k in p for p, _ in seen)]
         average = lambda rows: (mean(r[0] for r in rows), mean_rotation([r[1] for r in rows]))
         heads = [h for _, h in seen if h]
@@ -681,18 +668,15 @@ class App:
                          average(heads) if len(heads) == len(seen) else None)
         self.mark_at, self.mark_tick, self.mark_seen = now + 6, 0, []
         beep(1000, 250)
-        if not self.marking and all(self.marks):
-            self.use_turns(now)
-
-    def next_step(self):
-        if self.cfg["pose"] == "pencil":  # VRChat has to be calibrated while the feet are shown apart
-            return "calibrate the pencil T-pose again, and VRChat right after the long beep"
-        return "do your full-body calibration in VRChat"
+        if not self.marking and all(self.marks) and self.use_turns(now):
+            self.marking = [4]  # one more: forward again, to line VRChat up with what was just measured
 
     def use_turns(self, now):
         try:
             turns = Turns(self.marks)
             still, seen = self.pose
+            if seen and self.align.turn is None:
+                self.align.turn = turns.headset_turn()
             shift = turns.shift(self.align.turn) if seen and self.align.turn is not None else None
             before = self.cal.origin
             self.turns = turns
@@ -703,18 +687,45 @@ class App:
         except (ValueError, NotReady) as e:
             self.turn_note = (str(e), False)
             beep(300, 700)
-            return
+            return False
         if self.still and (forward or not seen):
             self.still = None
         if self.drift:
             self.drift.restart()
         moved = self.cal.origin - before
-        self.turn_note = (f"Done. Your middle was {100 * math.hypot(moved[0], moved[2]):.0f} cm from where PuckLink had it. "
-                          f"Now {self.next_step()}.", True)
+        self.turn_note = (f"Measured. Your middle was {100 * math.hypot(moved[0], moved[2]):.0f} cm from where PuckLink had it. "
+                          "Now face forward again and look straight ahead until the long beep.", True)
         if not shift and turns.wander > 0.06:
             self.turn_note = (self.turn_note[0] + f" You moved about {100 * turns.wander:.0f} cm off the spot while turning, "
                               "so try once more if it still isn't right.", True)
-        beep(1300, 500)
+        return True
+
+    def finish_turns(self, now, poses):
+        """Facing forward again: VRChat was lined up before the middle was known, so do it once more."""
+        self.mark_seen = []
+        off = self.turned.get("hip", self.turned.get("chest", self.turned.get("left_foot", [0, 0, 0])))[1]
+        if abs((off - self.cfg["nudge"]["yaw"] + 180) % 360 - 180) > 35:
+            self.turn_note = ("Face forward, the same way as when you started. Trying again...", False)
+            self.marking, self.mark_at, self.mark_tick = [4], now + 4, 0
+            beep(300, 300)
+            return
+        self.relined = True
+        self.head_sends = [now, now + 0.8]
+        self.turn_note = ("Done. Now do your full-body calibration in VRChat again.", True)
+
+    def head_spot(self, now, poses):
+        """-> (neck, yaw) to line VRChat up with, in body space."""
+        if self.steam_head and self.drift and now - self.head_at < 0.3:
+            yaw = heading(self.drift.place(self.head)[1])
+            return None if yaw is None else (self.drift.neck(self.head), yaw)
+        if self.turns and self.relined:
+            under = self.turns.under(poses)
+            ahead = self.turns.forward(poses)
+            if under:
+                spot = self.cal._space(Vec(under[0], 0, under[1]), rot_y(0))[0]
+                way = self.cal.turn @ ahead if ahead else Vec(0, 0, 1)
+                return Vec(spot[0], self.cal.head[1], spot[2]), math.degrees(math.atan2(way[0], way[2]))
+        return self.cal.head, 0.0
 
     def start_calibration(self):
         if self.cfg["device"] != "laptop":
@@ -726,6 +737,7 @@ class App:
             self.head_sends = []
             # a strap may have slipped since last time, so the turns are measured afresh
             self.turns, self.marks, self.marking, self.turn_note = None, [None] * 4, [], ("", False)
+            self.relined = False
             self.window.clear()
 
     def cancel(self):
@@ -881,11 +893,6 @@ class App:
         # VRChat treats head rotation as a one-off alignment if nothing follows within 300 ms.
         # Send twice, well apart, because UDP can drop a packet.
         self.head_sends = [now, now + 0.8]
-        if self.cal.spread:
-            self.spread_until = now + 0.8 + SPREAD_FOR
-            if not self.still:
-                self.message = ("Calibrated. Keep your feet together and pull both triggers in VRChat before the low "
-                                "beep. Your avatar sees them apart until then.")
 
     def start_drift(self, now):
         self.drift = self.body = None
@@ -901,7 +908,7 @@ class App:
         """-> (direction they face, spot under them) in tracker space, each None while unknown."""
         if seen and self.align.turn is not None:
             return self.align.forward(seen), self.align.under(seen)
-        return None, self.turns and self.turns.under(still) or self.pivot.under(still)
+        return self.turns and self.turns.forward(still), self.turns and self.turns.under(still) or self.pivot.under(still)
 
     def find_direction(self):
         """Calibrated before these were known: move the set as soon as walking or turning shows them."""
@@ -917,13 +924,13 @@ class App:
             return
         if self.drift:
             self.drift.restart()
-        self.message = "Found you. Now " + self.next_step() + "."
+        self.message = "Found you. Now do your full-body calibration in VRChat."
         beep(1300, 120)
         threading.Timer(0.25, beep, (1300, 120)).start()
 
     def direct(self):
         """Send in the headset's own space? Then nothing depends on a one-off line-up in VRChat."""
-        return bool(self.cfg["exact"] and self.drift and "head" not in self.cal.rest)
+        return bool(self.cfg["exact"] and self.drift and "head" not in self.cal.rest and not self.steam_head)
 
     def direction_status(self):
         """-> (text, looks healthy)"""
@@ -946,39 +953,26 @@ class App:
         hands = {side: self.drift.place(pose) for side, (*pose, when) in self.hands.items() if now - when < 0.3}
         return self.body.solve(self.drift.neck(self.head), self.drift.place(self.head)[1], real, hands, wants, dt)
 
-    def line_up(self, now, poses):
-        """Keeps telling VRChat where the head is and which way it faces, so it knows where the trackers belong.
-
-        VRChat forgets this after 10 seconds without news. The trackers then swing round a far-away point and face
-        some other way, so saying it once at calibration isn't enough. Without a headset position, the head is
-        worked out from the body: the neck is carried by the hips."""
-        spot = self.cal.head_from(poses)
-        if not spot:
-            return  # the tracker is out of sight for a moment, and VRChat keeps the last answer
-        neck, yaw = spot
-        self.send("/tracking/trackers/head/position", neck)
-        # VRChat turns everything at once for a single message, and only slowly when they keep coming.
-        # So: silence during the countdown, one message in the pose, a pause, and then a steady stream.
-        since = now - self.calibrated_at
-        if self.phase in ("countdown", "holding") or 0 < since < 0.6:
-            return
-        self.send("/tracking/trackers/head/rotation", (0, yaw, 0))
-
     def stream(self, now, poses):
-        if self.head_sends and now >= self.head_sends[0]:
+        if "head" not in self.cal.rest and self.head_sends and now >= self.head_sends[0]:
             self.head_sends.pop(0)
+            spot = self.head_spot(now, poses)
+            if spot and self.cfg["align_head"] and not self.direct():
+                self.send("/tracking/trackers/head/position", spot[0])
+                self.send("/tracking/trackers/head/rotation", (0, spot[1], 0))
             if not self.head_sends:
-                beep(1300, 500)  # safe to relax
-        if self.cfg["align_head"] and "head" not in self.cal.rest and not self.direct():
-            self.line_up(now, poses)
-        apart = 0.0
-        if self.spread_until:
-            apart = max(0.0, min(1.0, (self.spread_until - now) / 0.3 + 1))  # full until then, and back within 0.3 s
-            if not apart:
-                self.spread_until = 0
-                beep(500, 300)
-                if self.message.startswith("Calibrated. Keep"):
-                    self.message = "Calibrated. Streaming to VRChat."
+                self.lined_up = now
+                self.relax_at = now + 0.7  # VRChat only turns once it has heard nothing for 0.3 s
+        elif self.relax_at and now >= self.relax_at:
+            self.relax_at = 0
+            beep(1300, 500)  # safe to relax
+        elif self.steam_head and not self.head_sends and not self.relax_at and now - self.lined_up > 1 \
+                and "head" not in self.cal.rest and self.cfg["align_head"]:
+            # The real headset, every frame: then VRChat can't lose its place while they turn, lean or walk.
+            spot = self.head_spot(now, poses) if now - self.head_at < 0.3 else None
+            if spot:
+                self.send("/tracking/trackers/head/position", spot[0])
+                self.send("/tracking/trackers/head/rotation", (0, spot[1], 0))
         out, real = {}, {}
         drift = self.drift if self.cfg["drift"] and "head" not in self.cal.rest else None
         if drift and not self.still and now - self.head_at < 0.5:
@@ -992,8 +986,6 @@ class App:
             p, r = self.cal.apply(role, pos, rot, self.cfg["nudge"])
             if drift:
                 p, r = drift.apply(p, r)
-            if apart and role in self.cal.spread:
-                p = p + rot_y(heading(r) or 0) @ Vec(apart * self.cal.spread[role], 0, 0)
             real[role] = p, r
         made, turns = self.fill_in(now, real, dt), {}
         direct = self.direct()

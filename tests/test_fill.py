@@ -43,5 +43,5 @@ assert lap.estimated == ["hip", "left_knee", "right_elbow", "right_knee"], lap.e
 feet = lap.source.poll; lap.source.poll = lambda: (lambda s, t, h: (s, {**t, "H": (world @ Vec(.02, .95, .1) + where, world)}, h))(*feet())
 lap.cfg["roles"]["H"] = "hip"; lap.start_calibration(); run(7); assert "hip" not in lap.estimated and lap.cfg["ik_hip"] and "hip" in lap.output, lap.estimated
 lap.cfg["roles"]["H"] = "off"; lap.start_calibration(); run(7); assert "hip" in lap.estimated
-lap.cfg.update({k: False for k in lap.cfg if k.startswith("ik_")}); run(.2); got.clear(); run(1); assert sorted(got) == [f"/tracking/trackers/{n}/{k}" for n in (3, 4, "head") for k in ("position", "rotation")], got
+lap.cfg.update({k: False for k in lap.cfg if k.startswith("ik_")}); run(.2); got.clear(); run(1); assert sorted(got) == [f"/tracking/trackers/{n}/{k}" for n in (3, 4) for k in ("position", "rotation")], got
 P.time.monotonic = real; print("FILL OK")
