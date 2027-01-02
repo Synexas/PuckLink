@@ -70,8 +70,8 @@ def play(before, after, head=True, look=(0, 0), only=None):
     msg = app.message; run(after); return app, first, err() if app.cal else None, msg
 a, x, y, m = play(25, 1); print("walked first: %.1f deg |" % x, m); assert abs(x) < 3 and a.still is None and "walk" not in m
 a, x, y, m = play(25, 1, look=(25, 40)); print("looking down and aside while calibrating: %.1f deg" % x); assert abs(x) < 3
-a, x, y, m = play(0, 40); print("calibrated first: %.1f then %.1f deg |" % (x, y), m, "|", a.message); assert abs(x) > 5 and abs(y) < 4 and "Direction found" in a.message and a.drift.stance is None or a.drift.samples
-a, x, y, m = play(0, 5, head=False); print("no headset data, feet only: %.1f deg |" % x, m, "|", a.direction_status()); assert a.still is None and 5 < abs(x) < 20
+a, x, y, m = play(0, 40); print("calibrated first: %.1f then %.1f deg |" % (x, y), m, "|", a.message); assert abs(x) > 5 and abs(y) < 4 and "Found you" in a.message and a.drift.stance is None or a.drift.samples
+a, x, y, m = play(0, 5, head=False); print("no headset data, feet only: %.1f deg |" % x, m, "|", a.direction_status()); assert a.still and "turn all the way round" in m and 5 < abs(x) < 20
 a, x, y, m = play(25, 1, only={"hip"}); print("just a hip tracker: %.1f deg" % x); assert abs(x) < 3
 a, x, y, m = play(0, 1, only={"hip"}); print("just a hip tracker, no walking:", a.message); assert a.cal is None
 print("DIRECTION OK")

@@ -16,6 +16,7 @@ EVERY = 0.5         # seconds between samples
 MAX_SHIFT, MAX_TURN = 0.40, 20.0   # bigger than this isn't slow drift
 SPEED, TURN_SPEED = 0.01, 0.5      # how fast a correction may move: 1 cm/s, half a degree/s
 SUDDEN = 0.18                      # a sample this far from the current answer is a jump or a lean
+EYES = 0.936                       # eye height, as a fraction of body height
 NECK_HEIGHT = 0.870                # of body height
 NECK = Vec(0, -0.075, -0.085)      # from between the eyes to the pivot of the neck
 
@@ -112,6 +113,11 @@ class Drift:
         """A (position, rotation) from VRChat, moved into calibrated body space."""
         p = self.back @ (pose[0] - self.start)
         return p + Vec(0, NECK_HEIGHT * self.height, 0), self.back @ pose[1]
+
+    def out(self, p, r):
+        """Calibrated body space -> the headset's own space, which VRChat shares with its trackers."""
+        q = self.back.T @ p
+        return Vec(q[0] + self.start[0], p[1] + self.eyes - EYES * self.height, q[2] + self.start[2]), self.back.T @ r
 
     def neck(self, head):
         return self.local(head) + Vec(0, NECK_HEIGHT * self.height, 0)

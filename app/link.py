@@ -328,7 +328,7 @@ def split_frame(body, also=None):
     while i + 2 <= len(body) and len(out) < 32:
         n = struct.unpack(">H", body[i:i + 2])[0]
         m = body[i + 2:i + 2 + n]
-        if len(m) == n and (m.startswith((b"/tracking/trackers/", b"/pucklink/")) or m == also):
+        if len(m) == n and (m.startswith(b"/tracking/trackers/") or m == also):
             out.append(m)
         i += 2 + n
     return out

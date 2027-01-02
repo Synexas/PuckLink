@@ -27,15 +27,15 @@ from pathlib import Path
 
 import steam
 from link import Link, clean_name, new_code, own_ips, split_frame, tidy_code
-from align import Align
+from align import Align, Pivot
 from drift import Drift, unity_matrix
-from headset import PARTS, Headset, find_vrchat, osc_messages, read_poses
+from headset import PARTS, Headset, find_vrchat, read_poses
 from ik import Body
-from pcvr import PCVR
 from vec import Mat, Vec, mean, mean_rotation, rot_y
 
 HERE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("PUCKLINK_DATA") or Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "PuckLink")
+VERSION = "0.3.2"
 WEB_PORT = 8777
 PHONE_PORT = 8778  # only open while phone control is switched on
 RATE = 72  # sends per second
@@ -51,18 +51,17 @@ ROLES = {
 PAIRS = [("left_foot", "right_foot"), ("left_knee", "right_knee"), ("left_elbow", "right_elbow")]
 # parts that can be estimated without a tracker. Knees are off until asked for.
 GUESSABLE = ("hip", "chest", "left_elbow", "right_elbow", "left_knee", "right_knee")
-HIP_TRACKER = 0.56  # a belt sits a little above the hip joint
 HEAD_BONE = ROLES["head"][1]
 DEFAULTS = {
     "device": "", "setup_done": False, "pc_code": "", "relay": "here", "relay_ip": "",
-    "target": "quest", "code": "", "ip": "", "port": 9000, "height": 1.70, "hip_height": 0.0, "hip_forward": 0.0,
-    "countdown": 10, "align_head": True,
+    "target": "quest", "code": "", "ip": "", "port": 9000, "height": 1.70, "foot_height": 0.10, "foot_forward": 0.08,
+    "countdown": 10, "snap": True, "align_head": True, "exact": True,
     "pose": "tpose", "drift": True, **{f"ik_{k}": "knee" not in k for k in GUESSABLE},
     "phone": False, "background": False, "saved": [],
     "nudge": {"x": 0.0, "y": 0.0, "z": 0.0, "yaw": 0.0}, "roles": {}, "key": "",
 }
-LIMITS = {"port": (1, 65535), "height": (0.8, 2.5), "hip_height": (0, 1.8),
-          "hip_forward": (-0.3, 0.3), "countdown": (3, 60)}
+LIMITS = {"port": (1, 65535), "height": (0.8, 2.5), "foot_height": (0, 0.4),
+          "foot_forward": (-0.2, 0.3), "countdown": (3, 60)}
 
 
 # ---------------------------------------------------------------- maths
@@ -88,10 +87,12 @@ class NotReady(Exception):
 
 
 class Calibration:
-    """Moves the whole set of trackers, as one solid piece, to a body at the origin facing +Z."""
+    """Maps tracker poses, captured in a T-pose, onto a body standing at the origin facing +Z."""
 
-    def __init__(self, poses, cfg, forward=None):
-        """`forward`, if known, is the direction they face in tracker space. It beats the left-right line."""
+    def __init__(self, poses, cfg, forward=None, centre=None):
+        """`forward` is the direction they face in tracker space, and `centre` the (x, z) spot under them,
+        where those are known. Both beat guessing from the feet. A wrong centre shows when they turn round:
+        the whole body swings off to one side by twice the error."""
         h = cfg["height"]
         pencil = cfg["pose"] == "pencil"
         right = Vec(0, 0, 0)
@@ -118,48 +119,48 @@ class Calibration:
             facing = known
         self.turn = rot_y(-facing)
 
-        # One move for the whole set: the hip tracker goes to where a hip tracker sits, and every other
-        # tracker keeps its real place around it.
-        if "hip" in poses:
-            anchor = poses["hip"][0]
-            goal = Vec(0, cfg["hip_height"] or HIP_TRACKER * h, cfg["hip_forward"])
-        else:  # no hip tracker, so stand the lowest part we have at its usual height
+        feet = [poses[k][0] for k in ("left_foot", "right_foot") if k in poses]
+        if feet:
+            base = mean(feet)
+            floor = base[1] - cfg["foot_height"]
+            back = cfg["foot_forward"]
+        else:
             low = min((k for k in poses if k != "head"), key=lambda k: ROLES[k][1])
             pair = next((p for p in PAIRS if low in p and all(k in poses for k in p)), (low,))
-            anchor = mean(poses[k][0] for k in pair)
-            goal = Vec(0, 0.10 if low.endswith("foot") else ROLES[low][1] * h, 0)
-        self.origin = anchor - self.turn.T @ goal
+            base = mean(poses[k][0] for k in pair)
+            floor, back = base[1] - ROLES[low][1] * h, 0.0
+        self.origin = Vec(base[0], floor, base[2]) + self.turn.T @ Vec(0, 0, -back)
+        if centre:
+            self.origin = Vec(centre[0], floor, centre[1])
 
         self.head = Vec(0, HEAD_BONE * h, 0)
-        # Where each body part is, as seen from its tracker. Only for filling in missing parts and for
-        # measuring drift: the tracker positions that are sent never use it.
         self.rest, self.offset = {}, {}
         for role, (pos, rot) in poses.items():
             p, r = self._space(pos, rot)
-            target = Vec(0 if role in ("hip", "chest", "head") else p[0], ROLES[role][1] * h, 0)
+            target = Vec(p[0], ROLES[role][1] * h, 0)
+            if role in ("hip", "chest", "head"):
+                target[0] = 0.0
             nice = role.replace("_", " ")
             if role.endswith("elbow") and p[1] < target[1] - 0.25:
                 raise NotReady("Arms aren't up. Hold them straight out to the sides.")
-            if (target - p).length() > 0.50:
+            if (target - p).length() > 0.40:
                 raise NotReady(f"The {nice} tracker is far from your {nice}. "
                                "Check its assignment and your height.")
             self.rest[role] = r
-            self.offset[role] = r.T @ (target - p)
+            snap = cfg["snap"] or role == "head"
+            self.offset[role] = r.T @ (target - p) if snap else Vec(0, 0, 0)
 
     def _space(self, pos, rot):
         return self.turn @ (pos - self.origin), self.turn @ rot
 
     def apply(self, role, pos, rot, nudge):
-        """The tracker itself, moved into VRChat's space and otherwise untouched."""
         p, r = self._space(pos, rot)
-        if role == "head":  # the reference the rest is lined up to, so it isn't nudged
+        p = p + r @ self.offset[role]
+        r = r @ self.rest[role].T
+        if role == "head":  # the reference itself: nudges move the body relative to it
             return p, r
         n = rot_y(nudge["yaw"])
         return n @ p + Vec(nudge["x"], nudge["y"], nudge["z"]), n @ r
-
-    def joint(self, role, p, r):
-        """The body part under a tracker that apply() has placed."""
-        return p + r @ self.offset[role], r @ self.rest[role].T
 
 
 # ---------------------------------------------------------------- tracker sources
@@ -283,7 +284,6 @@ def osc_chat(text):
     return pad(b"/chatbox/input") + pad(b",sTF") + pad(text.encode("ascii"))
 
 
-MARK = "/pucklink/calibrated"  # laptop to PC: they are in the pose right now. Carries their height.
 TEST_MESSAGE = osc_chat("PuckLink test: it works!")
 
 
@@ -306,7 +306,7 @@ def clean_config(new, old):
             if not lo <= v <= hi:
                 raise ValueError(f"{k.replace('_', ' ')} must be between {lo} and {hi}")
             cfg[k] = int(v) if k in ("port", "countdown") else v
-    for k in ("align_head", "setup_done", "drift", "phone", "background", *(f"ik_{k}" for k in GUESSABLE)):
+    for k in ("snap", "align_head", "exact", "setup_done", "drift", "phone", "background", *(f"ik_{k}" for k in GUESSABLE)):
         if k in new:
             cfg[k] = bool(new[k])
     if new.get("target") in ("quest", "pc"):
@@ -317,7 +317,7 @@ def clean_config(new, old):
         cfg["device"] = new["device"]
     if new.get("pose") in ("tpose", "pencil"):
         cfg["pose"] = new["pose"]
-    if new.get("relay") in ("here", "steamvr", "quest"):
+    if new.get("relay") in ("here", "quest"):
         cfg["relay"] = new["relay"]
     if "pc_code" in new:
         cfg["pc_code"] = tidy_code(new["pc_code"])
@@ -386,12 +386,11 @@ class App:
         self.hands = {}                        # side -> (position, rotation, when)
         self.passed = {}
         self.headset = None
-        self.pcvr = None                       # PC only: feeds the SteamVR driver
-        self.marks = []
         self.drift = None                      # also holds how headset space lines up with body space
         self.body = None
         self.estimated = []
         self.align = Align()                   # learns how tracker space is turned against headset space
+        self.pivot = Pivot()                   # finds their middle from turning round, without a headset
         self.still = None                      # captured pose and headset, until the direction is known
         self.calibrated_at = self.streamed_at = 0
         self.steam = {}
@@ -419,8 +418,7 @@ class App:
                 self.link.close()
             self.link, self.linked_to = (Link(*want, self.deliver) if want else None), want
         # VRChat shares the headset's position with whichever computer is next to it on the network.
-        asks = c["device"] == "pc" and c["relay"] != "steamvr" or c["device"] == "laptop"
-        listen = asks and (c["drift"] if c["device"] == "pc" else c["target"] == "quest" and c["ip"])
+        listen = c["drift"] if c["device"] == "pc" else c["device"] == "laptop" and c["target"] == "quest" and c["ip"]
         if listen and not self.headset:
             try:
                 self.headset = Headset(own_ips, self.on_poses, self.trusted, log)
@@ -429,12 +427,6 @@ class App:
         elif self.headset and not listen:
             self.headset.close()
             self.headset = None
-        vive = c["device"] == "pc" and c["relay"] == "steamvr"
-        if vive and not self.pcvr:
-            self.pcvr = PCVR(to_unity, unity_matrix, unity_euler, self.on_poses, log)
-        elif self.pcvr and not vive:
-            self.pcvr.close()
-            self.pcvr = None
 
     def trusted(self, ip):
         """Headset data is only believed from the computer or Quest that runs VRChat."""
@@ -475,22 +467,8 @@ class App:
                 self.on_poses(read_poses(body[i + 2:i + 2 + n]))
                 i += 2 + n
             return
-        host = self.cfg["relay_ip"] if self.cfg["relay"] == "quest" else "127.0.0.1"
-        messages = split_frame(body, TEST_MESSAGE)
-        pcvr = self.pcvr
-        if pcvr:
-            for m in messages:
-                for address, v in osc_messages(m):
-                    if address == MARK and len(v) == 1 and 0.5 < v[0] < 3:
-                        pcvr.calibrated(v[0])
-            sent = pcvr.trackers([m for m in messages if m.startswith(b"/tracking/")])
-            if sent:
-                self.received += sent
-                self.received_at = time.monotonic()
-            messages = [m for m in messages if m == TEST_MESSAGE]  # OSC would give VRChat everything twice
-        for m in messages:
-            if m.startswith(b"/pucklink/"):
-                continue
+        host = "127.0.0.1" if self.cfg["relay"] == "here" else self.cfg["relay_ip"]
+        for m in split_frame(body, TEST_MESSAGE):
             if not host:
                 return
             try:
@@ -526,6 +504,7 @@ class App:
             self.cfg = clean_config(new, self.cfg)
             if device != self.cfg["device"]:
                 self.align.clear()
+                self.pivot.clear()
                 self.still = None
                 self.cal, self.drift, self.phase, self.message = None, None, "idle", "Not calibrated yet"
                 self.head_at = 0
@@ -674,6 +653,7 @@ class App:
             poses = self.poses()
             if self.head and now - self.head_at < 0.2:
                 self.align.add(now, self.head, poses)
+            self.pivot.add(now, poses)
             if self.still:
                 self.find_direction()
             if self.phase in ("countdown", "holding"):
@@ -725,24 +705,24 @@ class App:
             still[role] = (centre, mean_rotation([w[1][role][1] for w in self.window]))
         try:
             seen = self.head if self.head and now - self.head_at < 0.5 else None
-            forward = self.align.forward(seen) if seen else None
-            self.cal = Calibration(still, self.cfg, forward)
+            forward, centre = self.where(still, seen)
+            self.cal = Calibration(still, self.cfg, forward, centre)
         except NotReady as e:
             self.message = str(e)
             return
         self.start_drift(now)
         self.calibrated_at = now
         self.phase, self.message = "streaming", "Calibrated. Streaming to VRChat."
-        self.still = (still, seen) if seen and not forward else None
+        self.still = (still, seen) if (not forward if seen else not centre and "hip" in still) else None
         if self.still:
-            self.message = "Calibrated. Now walk around normally for a few seconds, before VRChat's own calibration, " \
-                           "so PuckLink can find exactly which way you face."
+            self.message = "Calibrated. Now " + (
+                "walk around normally for a few seconds" if seen else "turn all the way round on the spot, once or twice") \
+                + ", before VRChat's own calibration, so PuckLink can find exactly where you are."
         self.cfg["nudge"] = dict(DEFAULTS["nudge"])
         self.save()
         # VRChat treats head rotation as a one-off alignment if nothing follows within 300 ms.
         # Send twice, well apart, because UDP can drop a packet.
         self.head_sends = [now, now + 0.8]
-        self.marks = [now, now + 0.8] if self.cfg["target"] == "pc" else []
 
     def start_drift(self, now):
         self.drift = self.body = None
@@ -754,32 +734,45 @@ class App:
             except ValueError as e:
                 log(str(e))
 
+    def where(self, still, seen):
+        """-> (direction they face, spot under them) in tracker space, each None while unknown."""
+        if seen and self.align.turn is not None:
+            return self.align.forward(seen), self.align.under(seen)
+        return None, self.pivot.under(still)
+
     def find_direction(self):
-        """Calibrated before the direction was known: turn the set as soon as walking about shows it."""
-        still, head = self.still
-        forward = self.align.forward(head)
-        if not forward:
+        """Calibrated before these were known: move the set as soon as walking or turning shows them."""
+        still, seen = self.still
+        forward, centre = self.where(still, seen)
+        if not (forward if seen else centre):
             return
         self.still = None
         try:
-            self.cal = Calibration(still, self.cfg, forward)
+            self.cal = Calibration(still, self.cfg, forward, centre)
         except NotReady as e:
             self.message = str(e)
             return
         if self.drift:
             self.drift.restart()
-        self.message = "Direction found. Now do your full-body calibration in VRChat."
+        self.message = "Found you. Now do your full-body calibration in VRChat."
         beep(1300, 120)
         threading.Timer(0.25, beep, (1300, 120)).start()
+
+    def direct(self):
+        """Send in the headset's own space? Then nothing depends on a one-off line-up in VRChat."""
+        return bool(self.cfg["exact"] and self.drift and "head" not in self.cal.rest)
 
     def direction_status(self):
         """-> (text, looks healthy)"""
         if self.align.turn is not None:
-            return "PuckLink knows which way you face.", True
+            return "PuckLink knows exactly where you are and which way you face.", True
         if time.monotonic() - self.head_at > 2:
-            return "Your feet will show which way you face, so keep them level. " \
-                   "Sharing your headset's position makes this exact: see Drift correction in Fit.", False
-        return "Walk around normally with your headset on for a few seconds, and PuckLink learns which way you face.", False
+            if self.pivot.middle is not None:
+                return "PuckLink knows where your middle is, so turning round works. Keep your feet level when you " \
+                       "calibrate. Sharing your headset's position would make it exact: see Drift correction in Fit.", True
+            return "VRChat isn't sharing your headset's position yet: see Drift correction in Fit. Until then, turn all " \
+                   "the way round on the spot once or twice, so PuckLink learns where your middle is.", False
+        return "Walk around normally with your headset on for a few seconds, and PuckLink learns where you are.", False
 
     def fill_in(self, now, real, dt):
         """Estimates the wanted parts that have no tracker. An assigned tracker that is briefly out of
@@ -791,20 +784,17 @@ class App:
         return self.body.solve(self.drift.neck(self.head), self.drift.place(self.head)[1], real, hands, wants, dt)
 
     def stream(self, now, poses):
-        if self.marks and now >= self.marks[0]:
-            self.marks.pop(0)
-            self.send(MARK, (self.cfg["height"],))
         if "head" not in self.cal.rest and self.head_sends and now >= self.head_sends[0]:
             self.head_sends.pop(0)
-            if self.cfg["align_head"]:
+            if self.cfg["align_head"] and not self.direct():
                 self.send("/tracking/trackers/head/position", self.cal.head)
                 self.send("/tracking/trackers/head/rotation", (0, 0, 0))
             if not self.head_sends:
                 beep(1300, 500)  # safe to relax
-        out, sends, joints = {}, {}, {}
+        out, real = {}, {}
         drift = self.drift if self.cfg["drift"] and "head" not in self.cal.rest else None
         if drift and not self.still and now - self.head_at < 0.5:
-            plain = {k: self.cal.joint(k, *self.cal.apply(k, *poses[k], DEFAULTS["nudge"])) for k in ("hip", "chest", "left_foot", "right_foot")
+            plain = {k: self.cal.apply(k, *poses[k], DEFAULTS["nudge"]) for k in ("hip", "chest", "left_foot", "right_foot")
                      if k in poses and k in self.cal.rest}
             drift.update(now, self.head, plain, now - self.streamed_at)
         dt, self.streamed_at = min(max(now - self.streamed_at, 0), 0.2), now
@@ -814,15 +804,16 @@ class App:
             p, r = self.cal.apply(role, pos, rot, self.cfg["nudge"])
             if drift:
                 p, r = drift.apply(p, r)
-            joints[role] = self.cal.joint(role, p, r)
-            # A tracker on the headset stands in for the head itself. All others go out as they are.
-            sends[role] = joints[role] if role == "head" else (p, r)
-        made = self.fill_in(now, joints, dt)
-        for role, (p, r) in (sends | made).items():
+            real[role] = p, r
+        made = self.fill_in(now, real, dt)
+        direct = self.direct()
+        for role, (p, r) in (real | made).items():
             n = ROLES[role][0]
+            out[role] = [round(float(v), 3) for v in p]
+            if direct:
+                p, r = self.drift.out(p, r)
             self.send(f"/tracking/trackers/{n}/position", p)
             self.send(f"/tracking/trackers/{n}/rotation", unity_euler(r))
-            out[role] = [round(float(v), 3) for v in p]
         self.output, self.estimated = out, sorted(made)
         if self.batch:
             if self.link:
@@ -850,8 +841,8 @@ class App:
                 "status": self.status, "steam": self.steam, "left": max(0, math.ceil(self.go_at - time.monotonic()))
                 if self.phase == "countdown" else 0,
                 "receiving": bool(self.received_at and time.monotonic() - self.received_at < 2),
-                "received": self.received, "drift": self.drift_status(), "ik": self.ik_status(), "direction": self.direction_status(), "estimated": self.estimated,
-                "pcvr": self.pcvr.describe() if self.pcvr else ("", False), "phase": self.phase, "message": self.message,
+                "received": self.received, "drift": self.drift_status(), "ik": self.ik_status(), "direction": self.direction_status(),
+                "estimated": self.estimated, "version": VERSION, "phase": self.phase, "message": self.message,
                 "calibrated": self.cal is not None, "error": self.send_error, "sent": self.sent,
                 "hint": self.hint(),
                 "link": self.link.describe() if self.link else "",
@@ -971,7 +962,7 @@ def make_handler(app, window=None):
                     if not self.here():
                         return self.reply(403, {"error": "Do this on the computer itself, not from a phone."})
                     if self.path == "/api/steam":
-                        steam.act(str(body.get("do")), DATA)
+                        steam.act(str(body.get("do")))
                         app.steam = steam.status()
                     elif window:
                         window.leaving(self.headers.get("X-Page", ""), True)
@@ -1071,14 +1062,32 @@ class Server(ThreadingHTTPServer):
 
 
 def already_open(key):
-    """True if another PuckLink with these settings is answering."""
+    """The version of another PuckLink that is answering with these settings, or None."""
     import urllib.request
     try:
         q = urllib.request.Request(f"http://127.0.0.1:{WEB_PORT}/api/state", headers={"X-Key": key})
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        return "pc_code" in json.load(opener.open(q, timeout=3))["config"]
-    except (OSError, ValueError, KeyError):
-        return False
+        state = json.load(opener.open(q, timeout=3))
+        return state.get("version", "older") if "pc_code" in state["config"] else None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def replace_running(key):
+    """Asks another version of PuckLink to quit, so opening this one really opens this one."""
+    import urllib.request
+    try:
+        q = urllib.request.Request(f"http://127.0.0.1:{WEB_PORT}/api/quit", data=b"{}", headers={"X-Key": key})
+        urllib.request.build_opener(urllib.request.ProxyHandler({})).open(q, timeout=3).close()
+    except OSError:
+        pass
+    for _ in range(40):
+        time.sleep(0.25)
+        try:
+            return Server(("127.0.0.1", WEB_PORT), BaseHTTPRequestHandler)
+        except OSError:
+            continue
+    return None
 
 
 def watch_phone(app, window):
@@ -1100,7 +1109,7 @@ def watch_phone(app, window):
 
 def watch_steam(app):
     while app.running:
-        if app.cfg["device"] == "laptop" or app.pcvr:
+        if app.cfg["device"]:
             try:
                 app.steam = steam.status()
             except Exception as e:
@@ -1122,11 +1131,17 @@ def main():
     try:
         server = Server(("127.0.0.1", WEB_PORT), make_handler(app, window))
     except OSError:
-        if already_open(app.cfg["key"]):
-            open_window(url)
+        running = already_open(app.cfg["key"])
+        server = replace_running(app.cfg["key"]) if running and running != VERSION else None
+        if server:
+            server.RequestHandlerClass = make_handler(app, window)
         else:
-            alert(f"Another program is using port {WEB_PORT}, so PuckLink can't start.")
-        os._exit(0)
+            if running == VERSION:
+                open_window(url)
+            else:
+                alert(f"Another program is using port {WEB_PORT}, so PuckLink can't start. If it's an older PuckLink, "
+                      "restart this computer and try again.")
+            os._exit(0)
     gc.collect()
     gc.freeze()  # everything loaded so far stays for good, so don't keep re-checking it
     for job in (server.serve_forever, app.loop, lambda: watch_steam(app),

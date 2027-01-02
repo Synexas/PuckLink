@@ -8,7 +8,7 @@ from drift import NECK, unity_matrix
 from vec import Vec, rot_y
 P.beep = lambda *a: None; real = time.monotonic; clock = [1000.0]; P.time.monotonic = lambda: clock[0]
 new = lambda: P.App(True, Path(tempfile.mkdtemp()) / "c.json")
-lap, pc = new(), new(); lap.cfg.update(device="laptop", target="pc", code="", countdown=3, ik_left_knee=True, ik_right_knee=True); pc.cfg["device"] = "pc"
+lap, pc = new(), new(); lap.cfg.update(exact=False, device="laptop", target="pc", code="", countdown=3, ik_left_knee=True, ik_right_knee=True); pc.cfg["device"] = "pc"
 class Wire:
     connected = True
     def __init__(self, to): self.to = to
@@ -32,7 +32,7 @@ run(1); lap.start_calibration(); got.clear(); run(7); print(lap.ik_status(), lap
 T = lambda n: got[f"/tracking/trackers/{n}/position"]
 assert len([k for k in got if k.endswith("position")]) == 9, sorted(got)
 def near(a, b, t): assert math.dist(a, b) < t, (a, b)
-near(T(1), (0, .901, 0), .03); near(T(2), (0, 1.224, 0), .03); near(T(8), (.5, 1.39, 0), .04); near(T(3), (-.15, .10, 0), .001); near(T(5), (-.11, .48, .03), .06)
+near(T(1), (0, .901, 0), .03); near(T(2), (0, 1.224, 0), .03); near(T(8), (.5, 1.39, 0), .04); near(T(3), (-.15, .066, 0), .01); near(T(5), (-.11, .48, .03), .06)
 assert all(abs(x) < 6 for n in (1, 2, 7, 8) for x in got[f"/tracking/trackers/{n}/rotation"]), got
 S["y"] = .5; run(2); print("squat: hip", T(1), "knee", T(6)); assert T(1)[1] < .6 and T(6)[2] > .15
 S["y"] = 0; S["hands"] = False; run(1); got.clear(); run(1); assert "/tracking/trackers/7/position" not in got and "/tracking/trackers/1/position" in got

@@ -1,9 +1,10 @@
-"""Finds which way tracker space is turned compared with headset space, from ordinary walking about.
+"""Finds how tracker space sits against headset space, from ordinary walking about.
 
 The headset and a body tracker are carried by the same person, so they trace the same path. Turning one
-path until it sits on the other gives the direction between the two spaces. That needs no special pose,
+path until it sits on the other gives the direction and the distance between the two spaces. That needs no special pose,
 no careful step, and doesn't care where the person is looking.
 """
+import cmath
 import math
 from collections import deque
 
@@ -25,6 +26,7 @@ class Align:
         self.last = None
         self.trail = deque(maxlen=12)
         self.off, self.lag = Vec(0, 0, 0), 0.0   # last answers, to start the next search from
+        self.shift = (0.0, 0.0)
         self.turn, self.error = None, None   # degrees from tracker space to headset space
 
     @staticmethod
@@ -102,7 +104,7 @@ class Align:
         # Neighbouring samples lean the same way, so only count one in eight (about 60 cm) as news.
         error = math.degrees(rough / max(spread, 1e-6) / math.sqrt(everything / 8))
         if spread > SPREAD and error < SURE:
-            self.turn, self.error = turn, error
+            self.turn, self.error, self.shift = turn, error, (x, z)
 
     def forward(self, head):
         """The way this headset pose faces, as a direction in tracker space. None until it is known."""
@@ -110,3 +112,67 @@ class Align:
         if self.turn is None or yaw is None:
             return None
         return rot_y(yaw - self.turn) @ Vec(0, 0, 1)
+
+    def under(self, head):
+        """The spot under this headset pose's neck, as (x, z) in tracker space. None until it is known."""
+        if self.turn is None:
+            return None
+        q = head[0] + head[1] @ NECK
+        p = rot_y(-self.turn) @ Vec(q[0] - self.shift[0], 0, q[2] - self.shift[1])
+        return p[0], p[2]
+
+
+class Pivot:
+    """Without a headset position: where the middle of the body is, seen from the hip tracker.
+
+    Someone turning round on the spot swings the tracker round a circle. Its centre is them."""
+    SECONDS = 12
+
+    def __init__(self):
+        self.clear()
+
+    def clear(self):
+        self.seen = deque()
+        self.part = None
+        self.middle, self.rough = None, 1.0
+        self.next = 0
+
+    def add(self, now, poses):
+        part = next((k for k in ("hip", "chest") if k in poses), None)
+        if part != self.part:
+            self.clear()
+            self.part = part
+        if part is None or self.seen and now - self.seen[-1][0] < 0.08:
+            return
+        self.seen.append((now, *poses[part]))
+        while now - self.seen[0][0] > self.SECONDS:
+            self.seen.popleft()
+        if now >= self.next and len(self.seen) > 25:
+            self.next = now + 0.5
+            self._solve()
+
+    def _solve(self):
+        s, first = list(self.seen), self.seen[0][2].T
+        ways, n = [], len(s)
+        for _, _, r in s:
+            yaw = heading(r @ first)
+            if yaw is None:
+                return
+            ways.append(cmath.exp(-1j * math.radians(yaw)))  # rot_y, acting on x + iz
+        spots = [complex(p[0], p[2]) for _, p, _ in s]
+        way, spot = sum(ways) / n, sum(spots) / n
+        swing = sum(abs(w - way) ** 2 for w in ways)
+        if swing / n < 0.5:  # they haven't turned far enough to tell
+            return
+        arm = -sum((w - way).conjugate() * (p - spot) for w, p in zip(ways, spots)) / swing
+        rough = math.sqrt(sum(abs(p + w * arm - spot - way * arm) ** 2 for w, p in zip(ways, spots)) / n)
+        if rough < 0.035 and abs(arm) < 0.35 and rough < self.rough * 1.5:
+            self.rough = rough
+            self.middle = s[0][2].T @ Vec(arm.real, 0, arm.imag)
+
+    def under(self, poses):
+        """The spot under the body, as (x, z) in tracker space. None until it is known."""
+        if self.middle is None or self.part not in poses:
+            return None
+        p = poses[self.part][0] + poses[self.part][1] @ self.middle
+        return p[0], p[2]
