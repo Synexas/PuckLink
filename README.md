@@ -14,7 +14,8 @@ It also works over long distances: the trackers can be on one Wi-Fi and the PC r
 - One `PuckLink.exe`, with nothing else to install except SteamVR on the laptop
 - Guided setup, including running SteamVR without a headset
 - T-pose calibration that lines the trackers up with your body in VRChat, with your feet apart or together
-  (pencil T-pose)
+  (pencil T-pose). With feet together, VRChat is shown a normal T-pose for 3 seconds so you can calibrate there without
+  moving your feet
 - Fills in hips, waist/chest, elbows and knees when you have no tracker there
 - Drift correction while you play, using your headset's position from VRChat
 - Direct, encrypted laptop-to-PC connection using a pairing code, even across different Wi-Fis
@@ -22,7 +23,8 @@ It also works over long distances: the trackers can be on one Wi-Fi and the PC r
 - Finds your Quest on the Wi-Fi for you
 - Shows tracker battery levels, where the tracker reports them
 - Relay mode: a PC can pass trackers on to a standalone Quest
-- Live 3D preview of your body
+- Live 3D preview of your body, as a stick figure or your own 3D model (`.glb`, `.vrm`, `.fbx` or `.obj`). The model stays
+  on your computer
 
 ## What you need
 
@@ -179,6 +181,6 @@ python tests/test_fill.py
 
 The exe bundles [Python](https://www.python.org/), [pyopenvr](https://github.com/cmbruns/pyopenvr) with Valve's
 OpenVR library, [python-zeroconf](https://github.com/python-zeroconf/python-zeroconf),
-[ifaddr](https://github.com/ifaddr/ifaddr) and [certifi](https://github.com/certifi/python-certifi), each under its own license.
+[ifaddr](https://github.com/ifaddr/ifaddr), [three.js](https://threejs.org) and [certifi](https://github.com/certifi/python-certifi), each under its own license.
 
 PuckLink is a fan project. It is not affiliated with HTC, Valve, VRChat, Meta or SlimeVR.

@@ -35,7 +35,7 @@ from vec import Mat, Vec, mean, mean_rotation, rot_y
 
 HERE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("PUCKLINK_DATA") or Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "PuckLink")
-VERSION = "0.3.4"
+VERSION = "0.3.5"
 WEB_PORT = 8777
 PHONE_PORT = 8778  # only open while phone control is switched on
 RATE = 72  # sends per second
@@ -84,6 +84,10 @@ def unity_euler(r):
 
 class NotReady(Exception):
     """The pose isn't a usable T-pose yet; the text tells the person why."""
+
+
+SPREAD = 0.06        # how far out each foot is in a normal T-pose, times height
+SPREAD_FOR = 3.0     # seconds after the long beep that feet held together are shown apart
 
 
 class Calibration:
@@ -149,6 +153,14 @@ class Calibration:
             self.rest[role] = r
             snap = cfg["snap"] or role == "head"
             self.offset[role] = r.T @ (target - p) if snap else Vec(0, 0, 0)
+
+        # In a pencil T-pose: how far to the side each leg tracker is from where a normal T-pose has it.
+        self.spread = {}
+        for side, s in (("left", -1), ("right", 1)) if pencil else ():
+            for role in (f"{side}_foot", f"{side}_knee"):
+                if role in poses:
+                    x = self._placed(role, *poses[role])[0][0]
+                    self.spread[role] = s * max(0.0, SPREAD * h - s * x)
 
         # Where the head is, as seen from each tracker that can stand in for it.
         self.to_head = {}
@@ -407,7 +419,7 @@ class App:
         self.go_at = 0
         self.last_tick = 0
         self.head_sends = []
-        self.trackers, self.moving, self.output = {}, {}, {}
+        self.trackers, self.moving, self.output, self.turned = {}, {}, {}, {}
         self.status, self.send_error, self.sent = "Starting", "", 0
         self.window = deque()
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -432,7 +444,7 @@ class App:
         self.turn_note = ("", False)
         self.pose = None                       # (captured pose, headset) of the last calibration
         self.still = None                      # captured pose and headset, until the direction is known
-        self.calibrated_at = self.streamed_at = 0
+        self.calibrated_at = self.streamed_at = self.spread_until = 0
         self.steam = {}
         self.link = self.linked_to = None
         self.connect()
@@ -672,6 +684,11 @@ class App:
         if not self.marking and all(self.marks):
             self.use_turns(now)
 
+    def next_step(self):
+        if self.cfg["pose"] == "pencil":  # VRChat has to be calibrated while the feet are shown apart
+            return "calibrate the pencil T-pose again, and VRChat right after the long beep"
+        return "do your full-body calibration in VRChat"
+
     def use_turns(self, now):
         try:
             turns = Turns(self.marks)
@@ -693,7 +710,7 @@ class App:
             self.drift.restart()
         moved = self.cal.origin - before
         self.turn_note = (f"Done. Your middle was {100 * math.hypot(moved[0], moved[2]):.0f} cm from where PuckLink had it. "
-                          "Now do your full-body calibration in VRChat again.", True)
+                          f"Now {self.next_step()}.", True)
         if not shift and turns.wander > 0.06:
             self.turn_note = (self.turn_note[0] + f" You moved about {100 * turns.wander:.0f} cm off the spot while turning, "
                               "so try once more if it still isn't right.", True)
@@ -864,6 +881,11 @@ class App:
         # VRChat treats head rotation as a one-off alignment if nothing follows within 300 ms.
         # Send twice, well apart, because UDP can drop a packet.
         self.head_sends = [now, now + 0.8]
+        if self.cal.spread:
+            self.spread_until = now + 0.8 + SPREAD_FOR
+            if not self.still:
+                self.message = ("Calibrated. Keep your feet together and pull both triggers in VRChat before the low "
+                                "beep. Your avatar sees them apart until then.")
 
     def start_drift(self, now):
         self.drift = self.body = None
@@ -895,7 +917,7 @@ class App:
             return
         if self.drift:
             self.drift.restart()
-        self.message = "Found you. Now do your full-body calibration in VRChat."
+        self.message = "Found you. Now " + self.next_step() + "."
         beep(1300, 120)
         threading.Timer(0.25, beep, (1300, 120)).start()
 
@@ -949,6 +971,14 @@ class App:
                 beep(1300, 500)  # safe to relax
         if self.cfg["align_head"] and "head" not in self.cal.rest and not self.direct():
             self.line_up(now, poses)
+        apart = 0.0
+        if self.spread_until:
+            apart = max(0.0, min(1.0, (self.spread_until - now) / 0.3 + 1))  # full until then, and back within 0.3 s
+            if not apart:
+                self.spread_until = 0
+                beep(500, 300)
+                if self.message.startswith("Calibrated. Keep"):
+                    self.message = "Calibrated. Streaming to VRChat."
         out, real = {}, {}
         drift = self.drift if self.cfg["drift"] and "head" not in self.cal.rest else None
         if drift and not self.still and now - self.head_at < 0.5:
@@ -962,19 +992,22 @@ class App:
             p, r = self.cal.apply(role, pos, rot, self.cfg["nudge"])
             if drift:
                 p, r = drift.apply(p, r)
+            if apart and role in self.cal.spread:
+                p = p + rot_y(heading(r) or 0) @ Vec(apart * self.cal.spread[role], 0, 0)
             real[role] = p, r
-        made = self.fill_in(now, real, dt)
+        made, turns = self.fill_in(now, real, dt), {}
         direct = self.direct()
         for role, (p, r) in (real | made).items():
             n = ROLES[role][0]
             out[role] = [round(float(v), 3) for v in p]
+            turns[role] = [round(float(v), 1) for v in unity_euler(r)]
             if direct:
                 p, r = self.drift.out(p, r)
             self.send(f"/tracking/trackers/{n}/position", p)
             turned = unity_euler(r)
             self.send(f"/tracking/trackers/{n}/rotation", turned)
             self.sending[role] = [*p, *turned]
-        self.output, self.estimated = out, sorted(made)
+        self.output, self.estimated, self.turned = out, sorted(made), turns
         if self.batch:
             if self.link:
                 self.link.send_frame(self.batch)
@@ -1012,7 +1045,7 @@ class App:
                 "trackers": [{"serial": s, "ok": p is not None, "battery": getattr(self.source, "battery", {}).get(s),
                               "speed": round(self.moving[s][1], 3) if s in self.moving else 0}
                              for s, p in sorted(self.trackers.items())],
-                "output": self.output if self.cal else {},
+                "output": self.output if self.cal else {}, "turned": self.turned if self.cal else {},
                 "head": [float(v) for v in self.cal.head] if self.cal else None,
                 "config": {k: v for k, v in self.cfg.items() if k != "key"},
                 "url": f"http://{lan_ip()}:{PHONE_PORT}/?k={self.cfg['key']}",
@@ -1032,6 +1065,7 @@ def lan_ip(toward="192.168.1.1"):
 
 def make_handler(app, window=None):
     page = (HERE / "ui.html").read_bytes()
+    scripts = {"/model.js", "/three.js"}  # only asked for when someone previews their own 3D model
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"  # keeps one connection open instead of a new thread per update
@@ -1086,6 +1120,8 @@ def make_handler(app, window=None):
             path = self.path.split("?")[0]
             if path == "/":
                 self.reply(200, page, "text/html; charset=utf-8")
+            elif path in scripts:
+                self.reply(200, (HERE / path[1:]).read_bytes(), "text/javascript; charset=utf-8")
             elif path == "/api/diagnosis":
                 if self.allowed():
                     self.reply(200, app.diagnosis())

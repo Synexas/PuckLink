@@ -38,7 +38,7 @@ main{grid-area:main;overflow:auto;padding:20px}
 #bar{grid-area:bar;padding:12px 20px 18px;display:grid;gap:8px}
 #bar .btn{min-height:58px;font-size:17px}
 #view{grid-area:view;margin:14px 14px 14px 0;background:var(--card);border-radius:14px;display:flex;flex-direction:column;overflow:hidden;min-height:0}
-#view canvas{flex:1;min-height:0;width:100%;cursor:grab;touch-action:none}#view p{padding:0 16px;margin:12px 0}
+#view canvas{flex:1;min-height:0;width:100%;cursor:grab;touch-action:none}#view p{padding:0 16px;margin:12px 0}#view .row{padding:0 16px 14px}#view .row .btn{min-height:36px;padding:6px 12px;font-size:13px}
 
 /* trackers */
 .tracks{display:grid;gap:12px;grid-template-columns:repeat(auto-fill,minmax(210px,1fr))}
@@ -87,7 +87,7 @@ dialog::backdrop{background:#0c0914cc}
   <nav id="nav" aria-label="Pages"></nav>
   <main id="main"></main>
   <div id="bar"><button class="btn main" id="tpose">Calibrate T-pose</button><div id="msg" class="small dim" aria-live="polite"></div></div>
-  <aside id="view"><canvas id="canvas" role="img" aria-label="Preview of your body from the tracker positions"></canvas><p class="small dim" id="viewnote"></p></aside>
+  <aside id="view"><canvas id="canvas" role="img" aria-label="Preview of your body from the tracker positions"></canvas><canvas id="canvas3" role="img" aria-label="Preview of your body as your own 3D model" hidden></canvas><p class="small dim" id="viewnote"></p><div class="row"><button class="btn" id="pickmodel">Use my own 3D model</button><button class="btn" id="dropmodel" hidden>Remove it</button><input type="file" id="modelfile" accept=".glb,.vrm,.fbx,.obj" hidden></div><p class="small" id="modelnote" role="status" style="margin-top:0" hidden></p></aside>
 </div>
 
 <div id="count" hidden role="alertdialog" aria-label="Calibrating"><strong id="num"></strong><p id="cmsg" aria-live="assertive"></p><p class="dim small" id="chint">Hold the pose until the laptop beeps high.</p><button class="btn" id="stop">Cancel</button></div>
@@ -138,7 +138,7 @@ const bodyHTML=()=>`<div class="body"><svg viewBox="0 0 470 430" fill="none" str
 const sizeHTML=()=>`<div class="fields">${field("height","Your height (cm)",'type="number" min="80" max="250"')}${field("foot_height","Foot tracker above floor (cm)",'type="number" min="0" max="40"')}${field("foot_forward","Foot tracker ahead of ankle (cm)",'type="number" min="-20" max="30"')}${field("countdown","Countdown (seconds)",'type="number" min="3" max="60"')}</div>`;
 const poseHTML=()=>`<div class="choices" style="margin:0 0 14px">
   <button class="choice" data-set='{"pose":"tpose"}'><b>T-pose</b><span class="dim">Feet apart, arms straight out, palms down.</span></button>
-  <button class="choice" data-set='{"pose":"pencil"}'><b>Pencil T-pose</b><span class="dim">Feet together, arms straight out, palms down.</span></button></div><p data-live="direction" role="status" style="margin:0 0 14px"></p>`;
+  <button class="choice" data-set='{"pose":"pencil"}'><b>Pencil T-pose</b><span class="dim">Feet together, arms straight out, palms down. VRChat sees your feet apart for 3 seconds after the long beep, so calibrate there right away.</span></button></div><p data-live="direction" role="status" style="margin:0 0 14px"></p>`;
 const driftHTML=()=>`<div class="card"><h2>${S.config.device==="pc"?"Headset position":"Drift correction"}</h2><label class="check" style="margin-top:0"><input type="checkbox" data-cfg="drift">${S.config.device==="pc"?"Share my headset and hand positions with the laptop":"Fix slow drift while I play"}</label>
   <p data-live="drift" role="status" style="margin:10px 0"></p><div class="row"><button class="btn" data-do="find" data-when="finder">Search for VRChat again</button><span class="small dim">${S.config.device==="pc"?"Needed for drift correction and for filling in missing body parts.":"Uses your headset's position from VRChat."} VRChat asks you to allow it the first time.</span></div></div>`;
 const IK={hip:"Hips",chest:"Waist and chest",left_elbow:"Left elbow",right_elbow:"Right elbow",left_knee:"Left knee",right_knee:"Right knee"};
@@ -293,23 +293,47 @@ document.addEventListener("visibilitychange",()=>{if(!document.hidden&&S)api("/a
 addEventListener("pageshow",e=>{if(e.persisted)location.reload()});
 
 /* ---------- 3D body preview: joints come from trackers where there are some, and are guessed in between */
-let turn=.55,drag=null;const cv=$("canvas");
-cv.onpointerdown=e=>{drag=e.clientX;cv.setPointerCapture(e.pointerId)};cv.onpointermove=e=>{if(drag!==null){turn+=(e.clientX-drag)*.01;drag=e.clientX}};cv.onpointerup=cv.onpointercancel=()=>drag=null;
+let turn=.55,drag=null,model=null,cv3=$("canvas3");const cv=$("canvas");
+function grab(c){c.onpointerdown=e=>{drag=e.clientX;c.setPointerCapture(e.pointerId)};c.onpointermove=e=>{if(drag!==null){turn+=(e.clientX-drag)*.01;drag=e.clientX}};c.onpointerup=c.onpointercancel=()=>drag=null}
+grab(cv);grab(cv3);
+/* Your own model stays in this window's storage on this device. It is never sent anywhere. */
+const shelf=(how,go)=>new Promise((ok,no)=>{const r=indexedDB.open("pucklink",1);r.onupgradeneeded=()=>r.result.createObjectStore("model");r.onerror=()=>no(r.error);
+  r.onsuccess=()=>{const t=r.result.transaction("model",how),q=go(t.objectStore("model"));t.oncomplete=()=>{r.result.close();ok(q.result)};t.onerror=t.onabort=()=>{r.result.close();no(t.error)}}});
+function modelNote(t,bad){const n=$("modelnote");n.textContent=t;n.hidden=!t;n.className="small "+(bad?"bad":"dim")}
+function dropModel(){if(model){model.close();model=null;const c=cv3.cloneNode();cv3.replaceWith(c);cv3=c;grab(c)}cv3.hidden=true;cv.hidden=false;$("dropmodel").hidden=true;$("pickmodel").textContent="Use my own 3D model"}
+async function showModel(name,data,keep){
+  $("pickmodel").disabled=true;modelNote("Loading your model...");
+  try{
+    if(data.byteLength>150e6)throw new Error("That file is over 150 MB. Use a smaller model.");
+    const M=await import("./model.js");const c=cv3.cloneNode(),m=await M.open(c,name,data);
+    dropModel();cv3.replaceWith(c);cv3=c;grab(c);model=m;cv3.hidden=false;cv.hidden=true;$("dropmodel").hidden=false;$("pickmodel").textContent="Change model";
+    let t=m.moves?"":"No skeleton PuckLink knows was found, so it moves and turns as one piece.";
+    if(keep)await shelf("readwrite",s=>s.put({name,data},"mine")).catch(()=>{t+=" It couldn't be saved, so you'll have to pick it again next time."});
+    modelNote(t.trim());
+  }catch(e){modelNote("Can't use that model. "+(e.message||e),true);return false}finally{$("pickmodel").disabled=false}return true;
+}
+$("pickmodel").onclick=()=>$("modelfile").click();
+$("modelfile").onchange=async e=>{const f=e.target.files[0];e.target.value="";if(f)showModel(f.name,await f.arrayBuffer(),true)};
+$("dropmodel").onclick=()=>{dropModel();modelNote("");shelf("readwrite",s=>s.delete("mine")).catch(()=>{})};
+if(window.indexedDB)shelf("readonly",s=>s.get("mine")).then(m=>m&&showModel(m.name,m.data)).catch(()=>{});
 const add=(a,b,k=1)=>a.map((v,i)=>v+b[i]*k),mid=(a,b,t=.5)=>a.map((v,i)=>v+(b[i]-v)*t);
 function skeleton(){
   const h=S.config.height,o=S.output,J={};
-  J.hip=o.hip||[0,.53*h,0];const rest=(x,y,z=0)=>add([J.hip[0],0,J.hip[2]],[x*h,y*h,z*h]);
+  const T=S.turned||{},yaw=((T.hip||T.chest||T.left_foot||T.right_foot||[0,0])[1])*Math.PI/180,Y=([x,y,z])=>[x*Math.cos(yaw)+z*Math.sin(yaw),y,z*Math.cos(yaw)-x*Math.sin(yaw)];J.yaw=yaw*180/Math.PI;
+  J.hip=o.hip||(o.left_foot&&o.right_foot?[(o.left_foot[0]+o.right_foot[0])/2,.53*h,(o.left_foot[2]+o.right_foot[2])/2]:[0,.53*h,0]);const rest=(x,y,z=0)=>add([J.hip[0],0,J.hip[2]],Y([x*h,y*h,z*h]));
   J.chest=o.chest||add(J.hip,[0,.19*h,0]);J.neck=add(J.chest,[0,.1*h,0]);J.head=o.head||add(J.neck,[0,.1*h,0]);
   for(const[s,x]of[["left",-1],["right",1]]){
-    J[s+"_foot"]=o[s+"_foot"]||rest(x*.07,.039);const hipj=add(J.hip,[x*.05*h,-.01*h,0]);J[s+"_hip"]=hipj;
+    J[s+"_foot"]=o[s+"_foot"]||rest(x*.07,.039);const hipj=add(J.hip,Y([x*.05*h,-.01*h,0]));J[s+"_hip"]=hipj;
     const gap=Math.hypot(...hipj.map((v,i)=>v-J[s+"_foot"][i])),bend=Math.sqrt(Math.max(0,(.245*h)**2-(gap/2)**2));
-    J[s+"_knee"]=o[s+"_knee"]||add(mid(hipj,J[s+"_foot"]),[0,0,bend]);
-    const sh=add(J.neck,[x*.1*h,-.005*h,0]);J[s+"_sh"]=sh;J[s+"_elbow"]=o[s+"_elbow"]||add(sh,[x*.16*h,0,0]);
-    J[s+"_hand"]=add(J[s+"_elbow"],J[s+"_elbow"].map((v,i)=>v-sh[i]),.9);J[s+"_toe"]=add(J[s+"_foot"],[0,-.02*h,.1*h]);
+    J[s+"_knee"]=o[s+"_knee"]||add(mid(hipj,J[s+"_foot"]),Y([0,0,bend]));
+    const sh=add(J.neck,Y([x*.1*h,-.005*h,0]));J[s+"_sh"]=sh;J[s+"_elbow"]=o[s+"_elbow"]||add(sh,Y([x*.16*h,0,0]));
+    J[s+"_hand"]=add(J[s+"_elbow"],J[s+"_elbow"].map((v,i)=>v-sh[i]),.9);J[s+"_toe"]=add(J[s+"_foot"],Y([0,-.02*h,.1*h]));
   }return J;
 }
 function view(){
-  setTimeout(()=>requestAnimationFrame(view),33);if(!S||$("shell").hidden||$("view").hidden||!cv.clientWidth)return;
+  setTimeout(()=>requestAnimationFrame(view),33);if(!S||$("shell").hidden||$("view").hidden)return;
+  if(model){if(cv3.clientWidth&&!document.hidden){const J=skeleton();model.draw(J,{yaw:J.yaw,...S.turned},S,turn,cv3.clientWidth,cv3.clientHeight,Math.min(devicePixelRatio||1,2))}return}
+  if(!cv.clientWidth)return;
   const r=devicePixelRatio||1,W=cv.clientWidth,H=cv.clientHeight;if(cv.width!==Math.round(W*r)||cv.height!==Math.round(H*r)){cv.width=Math.round(W*r);cv.height=Math.round(H*r)}
   const g=cv.getContext("2d");g.setTransform(r,0,0,r,0,0);g.clearRect(0,0,W,H);
   const J=skeleton(),h=S.config.height,k=Math.min((H-70)/(h*1.12),W/(h*1.15)),c=Math.cos(turn),s=Math.sin(turn),cx=J.hip[0],cz=J.hip[2];
