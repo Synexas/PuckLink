@@ -28,14 +28,14 @@ from pathlib import Path
 import steam
 from link import Link, clean_name, new_code, own_ips, split_frame, tidy_code
 from align import Align, Pivot, Turns
-from drift import Drift, unity_matrix
+from drift import Drift, heading, unity_matrix
 from headset import PARTS, Headset, find_vrchat, read_poses
 from ik import Body
 from vec import Mat, Vec, mean, mean_rotation, rot_y
 
 HERE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("PUCKLINK_DATA") or Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "PuckLink")
-VERSION = "0.3.3"
+VERSION = "0.3.4"
 WEB_PORT = 8777
 PHONE_PORT = 8778  # only open while phone control is switched on
 RATE = 72  # sends per second
@@ -150,13 +150,44 @@ class Calibration:
             snap = cfg["snap"] or role == "head"
             self.offset[role] = r.T @ (target - p) if snap else Vec(0, 0, 0)
 
+        # Where the head is, as seen from each tracker that can stand in for it.
+        self.to_head = {}
+        for role in ("hip", "chest"):
+            if role in poses:
+                p, r = self._placed(role, *poses[role])
+                self.to_head[role] = r.T @ (self.head - p)
+        self.feet_to_head = None
+        if "left_foot" in poses and "right_foot" in poses:
+            middle = mean(self._placed(k, *poses[k])[0] for k in ("left_foot", "right_foot"))
+            self.feet_to_head = self.head - middle
+
+    def head_from(self, poses):
+        """-> (neck position, yaw) worked out from the body, or None if the trackers for it aren't visible."""
+        for role in ("hip", "chest"):
+            if role in self.to_head:
+                if role not in poses:
+                    return None
+                p, r = self._placed(role, *poses[role])
+                yaw = heading(r)
+                return None if yaw is None else (p + r @ self.to_head[role], yaw)
+        if not self.feet_to_head or "left_foot" not in poses or "right_foot" not in poses:
+            return None
+        placed = [self._placed(k, *poses[k]) for k in ("left_foot", "right_foot")]
+        a, b = (heading(r) for _, r in placed)
+        if a is None or b is None:
+            return None
+        yaw = a + ((b - a + 180) % 360 - 180) / 2
+        return mean(p for p, _ in placed) + rot_y(yaw) @ self.feet_to_head, yaw
+
+    def _placed(self, role, pos, rot):
+        p, r = self._space(pos, rot)
+        return p + r @ self.offset[role], r @ self.rest[role].T
+
     def _space(self, pos, rot):
         return self.turn @ (pos - self.origin), self.turn @ rot
 
     def apply(self, role, pos, rot, nudge):
-        p, r = self._space(pos, rot)
-        p = p + r @ self.offset[role]
-        r = r @ self.rest[role].T
+        p, r = self._placed(role, pos, rot)
         if role == "head":  # the reference itself: nudges move the body relative to it
             return p, r
         n = rot_y(nudge["yaw"])
@@ -893,14 +924,31 @@ class App:
         hands = {side: self.drift.place(pose) for side, (*pose, when) in self.hands.items() if now - when < 0.3}
         return self.body.solve(self.drift.neck(self.head), self.drift.place(self.head)[1], real, hands, wants, dt)
 
+    def line_up(self, now, poses):
+        """Keeps telling VRChat where the head is and which way it faces, so it knows where the trackers belong.
+
+        VRChat forgets this after 10 seconds without news. The trackers then swing round a far-away point and face
+        some other way, so saying it once at calibration isn't enough. Without a headset position, the head is
+        worked out from the body: the neck is carried by the hips."""
+        spot = self.cal.head_from(poses)
+        if not spot:
+            return  # the tracker is out of sight for a moment, and VRChat keeps the last answer
+        neck, yaw = spot
+        self.send("/tracking/trackers/head/position", neck)
+        # VRChat turns everything at once for a single message, and only slowly when they keep coming.
+        # So: silence during the countdown, one message in the pose, a pause, and then a steady stream.
+        since = now - self.calibrated_at
+        if self.phase in ("countdown", "holding") or 0 < since < 0.6:
+            return
+        self.send("/tracking/trackers/head/rotation", (0, yaw, 0))
+
     def stream(self, now, poses):
-        if "head" not in self.cal.rest and self.head_sends and now >= self.head_sends[0]:
+        if self.head_sends and now >= self.head_sends[0]:
             self.head_sends.pop(0)
-            if self.cfg["align_head"] and not self.direct():
-                self.send("/tracking/trackers/head/position", self.cal.head)
-                self.send("/tracking/trackers/head/rotation", (0, 0, 0))
             if not self.head_sends:
                 beep(1300, 500)  # safe to relax
+        if self.cfg["align_head"] and "head" not in self.cal.rest and not self.direct():
+            self.line_up(now, poses)
         out, real = {}, {}
         drift = self.drift if self.cfg["drift"] and "head" not in self.cal.rest else None
         if drift and not self.still and now - self.head_at < 0.5:

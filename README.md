@@ -63,6 +63,9 @@ measures that instead of guessing:
 - **Without it**, turn all the way round on the spot once or twice. The hip tracker swings round a circle, and the centre
   is you.
 
+PuckLink also keeps telling VRChat where your head is the whole time you play. VRChat forgets it after a few seconds
+otherwise, and then your trackers face the wrong way and slide when you turn.
+
 If turning still shifts you, use **Fix turning** on the Home screen right after calibrating. Stand on one spot and press
 a button while facing forward, then at 90, 180 and 270 degrees. **Do all four with beeps** does it without touching the
 laptop. Then do the full-body calibration in VRChat again. With phone control on, you can press them from your phone.
