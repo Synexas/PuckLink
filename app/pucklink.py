@@ -27,7 +27,7 @@ from pathlib import Path
 
 import steam
 from link import Link, clean_name, new_code, own_ips, split_frame, tidy_code
-from align import Align, Pivot
+from align import Align, Pivot, Turns
 from drift import Drift, unity_matrix
 from headset import PARTS, Headset, find_vrchat, read_poses
 from ik import Body
@@ -35,7 +35,7 @@ from vec import Mat, Vec, mean, mean_rotation, rot_y
 
 HERE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("PUCKLINK_DATA") or Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "PuckLink")
-VERSION = "0.3.2"
+VERSION = "0.3.3"
 WEB_PORT = 8777
 PHONE_PORT = 8778  # only open while phone control is switched on
 RATE = 72  # sends per second
@@ -391,6 +391,15 @@ class App:
         self.estimated = []
         self.align = Align()                   # learns how tracker space is turned against headset space
         self.pivot = Pivot()                   # finds their middle from turning round, without a headset
+        self.record, self.recorded_at = deque(maxlen=1200), 0   # last two minutes, for a diagnosis file
+        self.sending = {}
+        self.turns = None                      # measured middle, from the four turn buttons
+        self.marks = [None] * 4                # what was captured at 0, 90, 180 and 270 degrees
+        self.marking = []                      # which of those are still to do
+        self.mark_at = self.mark_tick = 0
+        self.mark_seen = []
+        self.turn_note = ("", False)
+        self.pose = None                       # (captured pose, headset) of the last calibration
         self.still = None                      # captured pose and headset, until the direction is known
         self.calibrated_at = self.streamed_at = 0
         self.steam = {}
@@ -505,6 +514,7 @@ class App:
             if device != self.cfg["device"]:
                 self.align.clear()
                 self.pivot.clear()
+                self.turns, self.marking, self.marks = None, [], [None] * 4
                 self.still = None
                 self.cal, self.drift, self.phase, self.message = None, None, "idle", "Not calibrated yet"
                 self.head_at = 0
@@ -516,6 +526,36 @@ class App:
                 self.phase, self.message = "idle", "Assignments changed. Calibrate again."
             self.save()
             self.connect()
+
+    def remember_frame(self, now, poses):
+        def flat(pose):
+            return [round(float(v), 4) for v in (*pose[0], *unity_euler(pose[1]))]
+        self.record.append({
+            "t": round(now, 3), "phase": self.phase, "raw": {k: flat(p) for k, p in poses.items()},
+            "head": flat(self.head) if self.head else None, "head_age": round(now - self.head_at, 3) if self.head else None,
+            "hands": {k: flat(h) for k, h in self.hands.items() if now - h[2] < 0.3},
+            "sent": {k: [round(float(v), 4) for v in s] for k, s in self.sending.items()} if self.cal else {},
+            "direct": self.direct() if self.cal else None, "waiting": bool(self.still),
+            "drift": [round(v, 4) for v in (self.drift.turn, self.drift.x, self.drift.z)] if self.drift else None})
+        self.sending = {}
+
+    def diagnosis(self):
+        """Everything needed to see what went wrong. Movement and settings only: no addresses, names or codes."""
+        private = {"key", "code", "pc_code", "ip", "relay_ip", "saved", "roles"}
+        with self.lock:
+            a, c, d = self.align, self.cal, self.drift
+            mat = lambda m: [[round(v, 5) for v in row] for row in m.r]
+            return {
+                "version": VERSION, "settings": {k: v for k, v in self.cfg.items() if k not in private},
+                "message": self.message, "direction": self.direction_status(), "drift": self.drift_status(), "ik": self.ik_status(),
+                "align": {"turn": a.turn, "error": a.error, "shift": a.shift, "offset": list(a.off), "lag": a.lag, "samples": len(a.samples)},
+                "pivot": {"middle": list(self.pivot.middle) if self.pivot.middle else None, "rough": self.pivot.rough},
+                "calibration": {"turn": mat(c.turn), "origin": list(c.origin), "rest": {k: mat(m) for k, m in c.rest.items()},
+                                "offset": {k: list(v) for k, v in c.offset.items()}} if c else None,
+                "headset_start": {"back": mat(d.back), "start": list(d.start), "eyes": d.eyes} if d else None,
+                "turns": [{"poses": {k: [*p[0], *unity_euler(p[1])] for k, p in m[0].items()},
+                           "head": [*m[1][0], *unity_euler(m[1][1])] if m[1] else None} if m else None for m in self.marks],
+                "turn_note": self.turn_note[0], "frames": list(self.record)}
 
     def drift_status(self):
         """-> (text, looks healthy)"""
@@ -566,6 +606,68 @@ class App:
         if self.headset:
             self.headset.again.set()
 
+    def start_marking(self, which):
+        """which: 0 to 3 for one button, or None for all four in a row."""
+        if which not in (0, 1, 2, 3, None):
+            raise ValueError("Unknown button")
+        with self.lock:
+            if not self.cal:
+                raise ValueError("Calibrate first")
+            self.marking = [0, 1, 2, 3] if which is None else [which]
+            if which is None:
+                self.marks = [None] * 4
+            self.mark_at = time.monotonic() + (10 if which is None else 3)
+            self.mark_tick, self.mark_seen = 0, []
+            self.turn_note = ("", False)
+
+    def mark_step(self, now, poses):
+        left = math.ceil(self.mark_at - now)
+        if left > 0:
+            if left != self.mark_tick and left <= 3:
+                beep(700, 120)
+            self.mark_tick = left
+            return
+        self.mark_seen.append((poses, self.head if self.head and now - self.head_at < 0.3 else None))
+        if now - self.mark_at < 0.5:
+            return
+        seen, n = self.mark_seen, self.marking.pop(0)
+        keys = [k for k in seen[-1][0] if all(k in p for p, _ in seen)]
+        average = lambda rows: (mean(r[0] for r in rows), mean_rotation([r[1] for r in rows]))
+        heads = [h for _, h in seen if h]
+        self.marks[n] = ({k: average([p[k] for p, _ in seen]) for k in keys},
+                         average(heads) if len(heads) == len(seen) else None)
+        self.mark_at, self.mark_tick, self.mark_seen = now + 6, 0, []
+        beep(1000, 250)
+        if not self.marking and all(self.marks):
+            self.use_turns(now)
+
+    def use_turns(self, now):
+        try:
+            turns = Turns(self.marks)
+            still, seen = self.pose
+            shift = turns.shift(self.align.turn) if seen and self.align.turn is not None else None
+            before = self.cal.origin
+            self.turns = turns
+            if shift:
+                self.align.shift = shift
+            forward, centre = self.where(still, seen)
+            self.cal = Calibration(still, self.cfg, forward, centre)
+        except (ValueError, NotReady) as e:
+            self.turn_note = (str(e), False)
+            beep(300, 700)
+            return
+        if self.still and (forward or not seen):
+            self.still = None
+        if self.drift:
+            self.drift.restart()
+        moved = self.cal.origin - before
+        self.turn_note = (f"Done. Your middle was {100 * math.hypot(moved[0], moved[2]):.0f} cm from where PuckLink had it. "
+                          "Now do your full-body calibration in VRChat again.", True)
+        if not shift and turns.wander > 0.06:
+            self.turn_note = (self.turn_note[0] + f" You moved about {100 * turns.wander:.0f} cm off the spot while turning, "
+                              "so try once more if it still isn't right.", True)
+        beep(1300, 500)
+
     def start_calibration(self):
         if self.cfg["device"] != "laptop":
             raise ValueError("Calibrate on the computer that has the trackers")
@@ -574,6 +676,8 @@ class App:
             self.go_at = time.monotonic() + self.cfg["countdown"]
             self.last_tick = 0
             self.head_sends = []
+            # a strap may have slipped since last time, so the turns are measured afresh
+            self.turns, self.marks, self.marking, self.turn_note = None, [None] * 4, [], ("", False)
             self.window.clear()
 
     def cancel(self):
@@ -656,10 +760,15 @@ class App:
             self.pivot.add(now, poses)
             if self.still:
                 self.find_direction()
+            if self.marking and self.cal:
+                self.mark_step(now, poses)
             if self.phase in ("countdown", "holding"):
                 self.calibrate_step(now, poses)
             if self.cal:
                 self.stream(now, poses)
+            if now - self.recorded_at >= 0.1:
+                self.recorded_at = now
+                self.remember_frame(now, poses)
 
     def calibrate_step(self, now, poses):
         if self.phase == "countdown":
@@ -713,6 +822,7 @@ class App:
         self.start_drift(now)
         self.calibrated_at = now
         self.phase, self.message = "streaming", "Calibrated. Streaming to VRChat."
+        self.pose = still, seen
         self.still = (still, seen) if (not forward if seen else not centre and "hip" in still) else None
         if self.still:
             self.message = "Calibrated. Now " + (
@@ -738,7 +848,7 @@ class App:
         """-> (direction they face, spot under them) in tracker space, each None while unknown."""
         if seen and self.align.turn is not None:
             return self.align.forward(seen), self.align.under(seen)
-        return None, self.pivot.under(still)
+        return None, self.turns and self.turns.under(still) or self.pivot.under(still)
 
     def find_direction(self):
         """Calibrated before these were known: move the set as soon as walking or turning shows them."""
@@ -813,7 +923,9 @@ class App:
             if direct:
                 p, r = self.drift.out(p, r)
             self.send(f"/tracking/trackers/{n}/position", p)
-            self.send(f"/tracking/trackers/{n}/rotation", unity_euler(r))
+            turned = unity_euler(r)
+            self.send(f"/tracking/trackers/{n}/rotation", turned)
+            self.sending[role] = [*p, *turned]
         self.output, self.estimated = out, sorted(made)
         if self.batch:
             if self.link:
@@ -842,7 +954,9 @@ class App:
                 if self.phase == "countdown" else 0,
                 "receiving": bool(self.received_at and time.monotonic() - self.received_at < 2),
                 "received": self.received, "drift": self.drift_status(), "ik": self.ik_status(), "direction": self.direction_status(),
-                "estimated": self.estimated, "version": VERSION, "phase": self.phase, "message": self.message,
+                "estimated": self.estimated, "version": VERSION,
+                "turns": {"done": [bool(m) for m in self.marks], "now": self.marking[0] if self.marking else None,
+                          "left": max(0, math.ceil(self.mark_at - time.monotonic())), "note": self.turn_note}, "phase": self.phase, "message": self.message,
                 "calibrated": self.cal is not None, "error": self.send_error, "sent": self.sent,
                 "hint": self.hint(),
                 "link": self.link.describe() if self.link else "",
@@ -924,6 +1038,9 @@ def make_handler(app, window=None):
             path = self.path.split("?")[0]
             if path == "/":
                 self.reply(200, page, "text/html; charset=utf-8")
+            elif path == "/api/diagnosis":
+                if self.allowed():
+                    self.reply(200, app.diagnosis())
             elif path == "/api/state":
                 if self.allowed():
                     if window and self.here():
@@ -950,6 +1067,8 @@ def make_handler(app, window=None):
                     app.update(body)
                 elif self.path == "/api/calibrate":
                     app.start_calibration()
+                elif self.path == "/api/mark":
+                    app.start_marking(body.get("turn"))
                 elif self.path == "/api/test":
                     app.test()
                 elif self.path == "/api/find-quest":

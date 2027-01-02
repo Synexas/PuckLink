@@ -176,3 +176,69 @@ class Pivot:
             return None
         p = poses[self.part][0] + poses[self.part][1] @ self.middle
         return p[0], p[2]
+
+
+class Turns:
+    """Where the middle of the body is, from standing on one spot facing forward, 90, 180 and 270 degrees."""
+
+    def __init__(self, marks):
+        """marks: four (poses, head) pairs, in that order. head is None without a headset position.
+        Raises ValueError with a message for the person."""
+        part = next((k for k in ("hip", "chest") if all(k in p for p, _ in marks)), None)
+        if not part and not all({"left_foot", "right_foot"} <= set(p) for p, _ in marks):
+            raise ValueError("A tracker was out of sight on one of the turns. Press that button again.")
+        self.part = part
+        self.first = [marks[0][0][k][1].T for k in self._keys()]
+        at = [self._read(p) for p, _ in marks]
+        turned = [-math.degrees(cmath.phase(w)) % 360 for _, w in at]
+        for i, (want, got) in enumerate(zip((0, 90, 180, 270), turned)):
+            # Turning left or right is equally fine, so 90 and 270 may be the other way round.
+            if min(abs((got - w + 180) % 360 - 180) for w in (want, -want)) > 40:
+                raise ValueError(f"The {want}° one doesn't look like a {want}° turn from facing forward. Press it again.")
+        if abs((turned[1] - turned[3] + 180) % 360 - 180) < 90:
+            raise ValueError("90° and 270° were the same direction. Keep turning the same way, then press one again.")
+        n = len(at)
+        way, spot = sum(w for _, w in at) / n, sum(p for p, _ in at) / n
+        swing = sum(abs(w - way) ** 2 for _, w in at)
+        self.arm = -sum((w - way).conjugate() * (p - spot) for p, w in at) / swing
+        middles = [p + w * self.arm for p, w in at]
+        centre = sum(middles) / n
+        self.wander = max(abs(m - centre) for m in middles)   # how far they strayed from the spot
+        if abs(self.arm) > 0.5:
+            raise ValueError("You moved too far between turns. Stay on one spot and press all four again.")
+        self.marks = marks
+
+    def _keys(self):
+        return (self.part,) if self.part else ("left_foot", "right_foot")
+
+    def _read(self, poses):
+        """-> (position, turn since facing forward), as complex numbers on x + iz."""
+        keys = self._keys()
+        p = mean(poses[k][0] for k in keys)
+        w = sum(cmath.exp(-1j * math.radians(heading(poses[k][1] @ r) or 0.0)) for k, r in zip(keys, self.first))
+        return complex(p[0], p[2]), w / (abs(w) or 1)
+
+    def under(self, poses):
+        """The spot under the body, as (x, z) in tracker space, or None."""
+        if any(k not in poses for k in self._keys()):
+            return None
+        p, w = self._read(poses)
+        c = p + w * self.arm
+        return c.real, c.imag
+
+    def shift(self, turn):
+        """With a headset position at every turn: the exact offset between the two spaces, as (x, z). Straying
+        from the spot doesn't matter then, because the headset strayed too."""
+        if any(h is None for _, h in self.marks):
+            return None
+        gap, ways = [], []
+        for poses, head in self.marks:
+            q = rot_y(-turn) @ (head[0] + head[1] @ NECK)
+            p, w = self._read(poses)
+            gap.append(complex(q[0], q[2]) - p)
+            ways.append(w)
+        way, mid = sum(ways) / 4, sum(gap) / 4
+        arm = sum((w - way).conjugate() * (g - mid) for w, g in zip(ways, gap)) / sum(abs(w - way) ** 2 for w in ways)
+        off = mid - way * arm
+        s = rot_y(turn) @ Vec(off.real, 0, off.imag)
+        return s[0], s[2]

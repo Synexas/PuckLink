@@ -63,6 +63,10 @@ measures that instead of guessing:
 - **Without it**, turn all the way round on the spot once or twice. The hip tracker swings round a circle, and the centre
   is you.
 
+If turning still shifts you, use **Fix turning** on the Home screen right after calibrating. Stand on one spot and press
+a button while facing forward, then at 90, 180 and 270 degrees. **Do all four with beeps** does it without touching the
+laptop. Then do the full-body calibration in VRChat again. With phone control on, you can press them from your phone.
+
 **Fit** shows whether it knows. If you calibrate first, it asks you to walk or turn afterwards and then corrects itself:
 wait for the two short high beeps before the full-body calibration in VRChat.
 
@@ -97,6 +101,7 @@ your headset's position with your hip or chest tracker and eases the trackers ba
 | A router is blocking the direct connection | Strict networks and phone hotspots can do this. Put the laptop on the PC's Wi-Fi. |
 | The tracker can't see a base station | Check the base station is on and has a clear view. |
 | You face backwards | Left and right are probably swapped. |
+| Anything else looks off | In **Settings**, follow the steps under "Something looks off?" and attach the file to a bug report. It holds your movements and settings, with no codes or addresses. |
 | Your body slides around with your head | In **Fit**, untick "Line up with my headset", recalibrate, then use VRChat's Auto-center OSC Trackers. |
 | Tracking slowly drifts off | Check the drift correction status in **Fit**, recalibrate, or strap a spare tracker to the headset and assign it to "On the headset". |
 

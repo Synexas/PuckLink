@@ -8,7 +8,7 @@ import pucklink as P
 from drift import NECK, unity_matrix
 from vec import Vec, rot_y
 P.beep = lambda *a: None; P.threading.Timer = lambda *a: type("T", (), {"start": lambda s: None})()
-def go(before, head=True, eyes=False, snap=True, belt=.12, foot=.10, after=None, drift=True):
+def go(before, head=True, eyes=False, snap=True, belt=.12, foot=.10, after=None, drift=True, buttons=None):
     app = P.App(True, Path(tempfile.mkdtemp()) / "c.json"); app.cfg.update(device="laptop", countdown=3, snap=snap, drift=drift)
     got, clock, S = {}, [1000.0], {"y": 0.0, "p": Vec(0, 0, 0), "h": None}; P.time.monotonic = lambda: clock[0]
     A, a, B, b = rot_y(200), Vec(1, -2, 3), rot_y(40), Vec(9, 0, 9)        # tracker space and headset space
@@ -34,6 +34,7 @@ def go(before, head=True, eyes=False, snap=True, belt=.12, foot=.10, after=None,
     if before: run(25 if before == "walk" else 8, before)
     S.update(y=0, p=Vec(0, 0, 0)); run(1); app.start_calibration(); run(6)
     if after: run(25 if after == "walk" else 8, after); S.update(y=0, p=Vec(0, 0, 0)); run(1)
+    if buttons: buttons(run, S, app); S.update(y=0, p=Vec(0, 0, 0)); run(1)
     where = lambda n: (space[0](got[n]["position"]), space[1] @ unity_matrix(*got[n]["rotation"]))
     bind = {}
     for n, v in bones.items(): p, r = where(n); bind[n] = r.T @ (real(v) - p)
@@ -52,3 +53,26 @@ for eyes in (False, True):
     w = show("no headset position, turned round first", before="turn", head=False, eyes=eyes, foot=.03); assert eyes or w < 3
     w = show("no headset position, turned round after", before=None, after="turn", head=False, eyes=eyes, foot=.03); assert eyes or w < 3
 print("TURNING OK")
+# the four buttons: 0, 90, 180, 270, pressed by someone who shuffles about and doesn't turn exactly
+import random
+def buttons(seed, head, walk=None, order=(0, 1, 2, 3), way=1, angles=None):
+    rnd = random.Random(seed); app = {}
+    def turning(run, S, a):
+        a.start_marking(None) if order is None else None
+        for i in (order if order is not None else (0, 1, 2, 3)):
+            S["y"] = way * (angles or (0, 90, 180, 270))[i] + rnd.uniform(-15, 15); S["p"] = Vec(rnd.gauss(0, .015), 0, rnd.gauss(0, .015))
+            if order is not None: a.start_marking(i); run(4)
+            else: run(10.7 if i == 0 else 6.55)
+    return go(before=walk, head=head, foot=.03, buttons=turning)
+for kw in (dict(head=False), dict(head=False, way=-1), dict(head=False, order=(3, 1, 0, 2)), dict(head=False, order=None), dict(head=True), dict(head=True, walk="walk")):
+    worst = 0
+    for seed in range(5): w, a = buttons(seed, **kw); worst = max(worst, w); assert all(a.marks) and a.turn_note[1], a.turn_note
+    print("four buttons", kw, "-> %.1f cm off at worst |" % worst, a.turn_note[0]); assert worst < (1 if kw.get("walk") else 5)
+for angles, say in (((0, 90, 90, 270), "180° one"), ((0, 90, 180, 90), "same direction")):
+    w, a = buttons(1, False, angles=angles); print(a.turn_note[0]); assert say in a.turn_note[0] and not a.turn_note[1]
+# the diagnosis file: complete enough to replay, and nothing private in it
+import json
+w, app = go(before="walk"); app.cfg.update(ip="192.168.7.7", code="7KQ2-M9XD-4TRA", saved=[{"name": "MyPC", "code": "AAAA-BBBB-CCCC"}]); text = json.dumps(app.diagnosis())
+for secret in ("192.168.7.7", "7KQ2", "MyPC", "AAAA", app.cfg["pc_code"], app.cfg["key"]): assert secret not in text
+d = json.loads(text); f = d["frames"][-1]; assert f["direct"] and set(f["raw"]) == {"hip", "left_foot", "right_foot"} and "hip" in f["sent"] and f["head"] and d["calibration"] and len(d["frames"]) > 200, f
+print("diagnosis file:", len(text) // 1024, "KB"); print("TURNING OK")
